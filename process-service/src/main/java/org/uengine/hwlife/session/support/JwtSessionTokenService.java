@@ -3,6 +3,7 @@ package org.uengine.hwlife.session.support;
 import java.time.Instant;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 import org.springframework.stereotype.Component;
@@ -12,14 +13,17 @@ import org.uengine.hwlife.session.entity.UserSessionEntity;
 import com.auth0.jwt.JWT;
 import com.auth0.jwt.algorithms.Algorithm;
 import com.auth0.jwt.interfaces.DecodedJWT;
+import com.fasterxml.jackson.databind.ObjectMapper;
 
 @Component
 public class JwtSessionTokenService {
 
     private final SessionProperties properties;
+    private final ObjectMapper objectMapper;
 
-    public JwtSessionTokenService(SessionProperties properties) {
+    public JwtSessionTokenService(SessionProperties properties, ObjectMapper objectMapper) {
         this.properties = properties;
+        this.objectMapper = objectMapper;
     }
 
     public String issue(UserSessionEntity session, Map<String, Object> userClaims) {
@@ -40,20 +44,31 @@ public class JwtSessionTokenService {
                 if (e.getKey() == null || e.getValue() == null) {
                     continue;
                 }
-                if (e.getValue() instanceof String s) {
-                    builder.withClaim(e.getKey(), s);
-                } else if (e.getValue() instanceof Integer i) {
-                    builder.withClaim(e.getKey(), i);
-                } else if (e.getValue() instanceof Long l) {
-                    builder.withClaim(e.getKey(), l);
-                } else if (e.getValue() instanceof Boolean b) {
-                    builder.withClaim(e.getKey(), b);
-                } else {
-                    builder.withClaim(e.getKey(), String.valueOf(e.getValue()));
-                }
+                putClaim(builder, e.getKey(), e.getValue());
             }
         }
         return builder.sign(algorithm);
+    }
+
+    @SuppressWarnings("unchecked")
+    private void putClaim(com.auth0.jwt.JWTCreator.Builder builder, String key, Object value) {
+        if (value instanceof String s) {
+            builder.withClaim(key, s);
+        } else if (value instanceof Integer i) {
+            builder.withClaim(key, i);
+        } else if (value instanceof Long l) {
+            builder.withClaim(key, l);
+        } else if (value instanceof Boolean b) {
+            builder.withClaim(key, b);
+        } else if (value instanceof Map<?, ?> map) {
+            builder.withClaim(key, (Map<String, ?>) map);
+        } else if (value instanceof List<?> list) {
+            builder.withClaim(key, list);
+        } else {
+            // POJO → Map (예: UserSearchResponse → iam claim)
+            Map<String, Object> asMap = objectMapper.convertValue(value, Map.class);
+            builder.withClaim(key, asMap);
+        }
     }
 
     public DecodedJWT verify(String token) {

@@ -5,6 +5,13 @@ import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.stereotype.Component;
 import org.uengine.hwlife.session.config.SessionProperties;
 
+/**
+ * SSO 신원 추출.
+ * <p>
+ * 인증 성공 후 TARGET({@code /session/sso}) 요청에 Proxy/SM이
+ * {@code SM_USER}, {@code SM_SERVERSESSIONID} Header를 1회 주입한다.
+ * 핸드셰이크는 Header만 신뢰한다.
+ */
 @Component
 public class SsoUserResolver {
 
@@ -14,40 +21,48 @@ public class SsoUserResolver {
         this.properties = properties;
     }
 
-    /**
-     * 사번 식별. 우선순위: HTTP Header {@code SM_USER} → Cookie {@code SM_USER}.
-     * (Proxy가 헤더로 넣는 경우 / 쿠키만 내려주는 경우 모두 대응)
-     */
-    public String resolveUserId(HttpServletRequest request) {
-        if (request == null) {
-            return null;
-        }
-        String name = properties.getSso().getUserHeader();
-        String fromHeader = trimToNull(request.getHeader(name));
-        if (fromHeader != null) {
-            return fromHeader;
-        }
-        return trimToNull(readCookie(request, name));
+    /** SSO TARGET용: {@code SM_USER} Header. */
+    public String resolveUserIdFromHeader(HttpServletRequest request) {
+        return header(request, properties.getSso().getUserHeader());
     }
 
-    public String resolveSmServerSessionId(HttpServletRequest request, String bodyValue) {
-        String fromBody = trimToNull(bodyValue);
-        if (fromBody != null) {
-            return fromBody;
-        }
-        if (request == null) {
+    /** SSO TARGET용: {@code SM_SERVERSESSIONID} Header. */
+    public String resolveSmServerSessionIdFromHeader(HttpServletRequest request) {
+        return header(request, properties.getSso().getSessionIdHeader());
+    }
+
+    /**
+     * 증거 검사 등: Header → parameter → cookie.
+     * (핸드셰이크 이후 API에는 Header 재주입이 없을 수 있음)
+     */
+    public String resolveUserId(HttpServletRequest request) {
+        return resolveValue(request, properties.getSso().getUserHeader());
+    }
+
+    public String resolveSmServerSessionId(HttpServletRequest request) {
+        return resolveValue(request, properties.getSso().getSessionIdHeader());
+    }
+
+    private static String header(HttpServletRequest request, String name) {
+        if (request == null || name == null) {
             return null;
         }
-        String headerName = properties.getSso().getSessionIdHeader();
-        String fromHeader = trimToNull(request.getHeader(headerName));
+        return trimToNull(request.getHeader(name));
+    }
+
+    private static String resolveValue(HttpServletRequest request, String name) {
+        String fromHeader = header(request, name);
         if (fromHeader != null) {
             return fromHeader;
         }
-        String fromParam = trimToNull(request.getParameter(headerName));
+        if (request == null || name == null) {
+            return null;
+        }
+        String fromParam = trimToNull(request.getParameter(name));
         if (fromParam != null) {
             return fromParam;
         }
-        return trimToNull(readCookie(request, headerName));
+        return trimToNull(readCookie(request, name));
     }
 
     private static String readCookie(HttpServletRequest request, String name) {

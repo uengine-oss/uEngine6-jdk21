@@ -63,6 +63,11 @@ public class SessionProperties {
         private String sessionCookie = "SMSESSION";
         private String sessionIdHeader = "SM_SERVERSESSIONID";
         private String logoutCookieValue = "LOGGEDOFF";
+       
+        /** SSO 핸드셰이크 성공 후 redirect path (기본 /auth/login). */
+        private String redirectSuccessPath = "/auth/login";
+        /** Header 누락 등 실패 시 redirect path. */
+        private String redirectFailPath = "/auth/login";
 
         public String getUserHeader() {
             return userHeader;
@@ -94,6 +99,22 @@ public class SessionProperties {
 
         public void setLogoutCookieValue(String logoutCookieValue) {
             this.logoutCookieValue = logoutCookieValue;
+        }
+
+        public String getRedirectSuccessPath() {
+            return redirectSuccessPath;
+        }
+
+        public void setRedirectSuccessPath(String redirectSuccessPath) {
+            this.redirectSuccessPath = redirectSuccessPath;
+        }
+
+        public String getRedirectFailPath() {
+            return redirectFailPath;
+        }
+
+        public void setRedirectFailPath(String redirectFailPath) {
+            this.redirectFailPath = redirectFailPath;
         }
     }
 }

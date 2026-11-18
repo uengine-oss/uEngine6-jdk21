@@ -111,6 +111,10 @@ spring:
 uengine:
   definition:
     basePath: ${UENGINE_BASEPATH:D:\uEngineProject\uEngine6-jdk21}
+  # SSO 인증 후 화면(web) 리다이렉트 base URL
+  process:
+    service:
+      url: ${UENGINE_PROCESS_SERVICE_URL:}
   session:
     idle-timeout-minutes: ${UENGINE_SESSION_IDLE_MINUTES:30}
     idle-timeout-max-minutes: ${UENGINE_SESSION_IDLE_MAX_MINUTES:30}
@@ -196,6 +200,9 @@ spring:
 uengine:
   definition:
     basePath: ${UENGINE_BASEPATH:/data/uengine/qa}
+  process:
+    service:
+      url: ${UENGINE_PROCESS_SERVICE_URL:}
   audit:
     sink: ${UENGINE_AUDIT_SINK:none}
     # sink: jpa
@@ -270,6 +277,9 @@ spring:
 uengine:
   definition:
     basePath: ${UENGINE_BASEPATH:/data/uengine/prod}
+  process:
+    service:
+      url: ${UENGINE_PROCESS_SERVICE_URL:}
   audit:
     sink: ${UENGINE_AUDIT_SINK:none}
     # sink: jpa

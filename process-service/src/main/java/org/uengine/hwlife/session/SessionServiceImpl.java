@@ -1,6 +1,10 @@
 package org.uengine.hwlife.session;
 
+import java.net.URI;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
 import java.util.Date;
+import java.util.Enumeration;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -8,23 +12,30 @@ import java.util.UUID;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.domain.PageRequest;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.CrossOrigin;
 import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.context.request.RequestContextHolder;
 import org.springframework.web.context.request.ServletRequestAttributes;
 import org.springframework.web.server.ResponseStatusException;
 import org.uengine.hwlife.iam.ExternalIAMService;
+import org.uengine.hwlife.iam.IAMIntegrationService;
 import org.uengine.hwlife.iam.dto.RsaKyprResponse;
 import org.uengine.hwlife.iam.dto.UserCtfnLognRequest;
 import org.uengine.hwlife.iam.dto.UserCtfnLognResponse;
+import org.uengine.hwlife.iam.dto.UserSearchRequest;
+import org.uengine.hwlife.iam.dto.UserSearchResponse;
+import org.uengine.hwlife.session.config.SessionProperties;
 import org.uengine.hwlife.session.dto.SessionLoginRequest;
 import org.uengine.hwlife.session.dto.SessionResponse;
-import org.uengine.hwlife.session.dto.SessionSsoRequest;
 import org.uengine.hwlife.session.dto.SessionTokenRequest;
 import org.uengine.hwlife.session.dto.SessionUserInfo;
 import org.uengine.hwlife.session.entity.UserSessionEntity;
@@ -55,6 +66,10 @@ public class SessionServiceImpl implements SessionService {
     private final SsoUserResolver ssoUserResolver;
     private final SsoSessionEvidenceChecker ssoEvidenceChecker;
     private final JwtSessionTokenService jwtSessionTokenService;
+    private final SessionProperties sessionProperties;
+    /** SSO 인증 후 화면 리다이렉트 base ({@code uengine.process.service.url}). */
+    private final String baseUrl;
+    private final IAMIntegrationService iamIntegrationService;
     private final ObjectMapper objectMapper;
     private final ExternalIAMService externalIamService = ExternalIAMService.getDefault();
 
@@ -65,6 +80,9 @@ public class SessionServiceImpl implements SessionService {
             SsoUserResolver ssoUserResolver,
             SsoSessionEvidenceChecker ssoEvidenceChecker,
             JwtSessionTokenService jwtSessionTokenService,
+            SessionProperties sessionProperties,
+            @Value("${uengine.process.service.url:}") String baseUrl,
+            IAMIntegrationService iamIntegrationService,
             ObjectMapper objectMapper) {
         this.sessionRepository = sessionRepository;
         this.idlePolicy = idlePolicy;
@@ -72,6 +90,9 @@ public class SessionServiceImpl implements SessionService {
         this.ssoUserResolver = ssoUserResolver;
         this.ssoEvidenceChecker = ssoEvidenceChecker;
         this.jwtSessionTokenService = jwtSessionTokenService;
+        this.sessionProperties = sessionProperties;
+        this.baseUrl = baseUrl;
+        this.iamIntegrationService = iamIntegrationService;
         this.objectMapper = objectMapper;
     }
 
@@ -80,15 +101,59 @@ public class SessionServiceImpl implements SessionService {
         return externalIamService.getRsaKypr();
     }
 
+    /**
+     * SSO TARGET(브라우저): Header → JWT → 302 #accessToken.
+     */
+    /**
+     * SSO 인증 후 FCC TARGET 진입점.
+     * SM이 Header(SM_USER, SM_SERVERSESSIONID) 주입한 뒤 이 API로 들어온다.
+     */
     @Override
     @Transactional
-    public SessionResponse loginSso(@RequestBody(required = false) SessionSsoRequest request) {
+    public ResponseEntity<Void> handshakeSso(
+            @RequestParam(value = "redirect_url", required = false) String redirectUrl,
+            @RequestParam(value = "idleTimeoutMinutes", required = false) Integer idleTimeoutMinutes) {
+
         HttpServletRequest http = currentRequest();
+        try {
+            SessionResponse issued = completeSsoLogin(http, idleTimeoutMinutes);
+            return redirectSsoSuccess(
+                    http, redirectUrl, issued.getAccessToken(),
+                    Boolean.TRUE.equals(issued.getDisplacedExisting()));
+        } catch (ResponseStatusException e) {
+            String reason = e.getReason() != null ? e.getReason() : "SSO_FAILED";
+            return redirectSsoFailure(http, reason, redirectUrl);
+        }
+    }
+
+    /**
+     * lognPssbYn === "true" → 대체, 그 외 → SSO. 결과는 JWT accessToken.
+     */
+    @Override
+    @Transactional
+    public SessionResponse login(@RequestBody(required = false) SessionLoginRequest request) {
+        if (isAlternateLogin(externalIamService.getRsaKypr())) {
+            return loginAlternate(request);
+        }
+        Integer idle = request != null ? request.getIdleTimeoutMinutes() : null;
+        HttpServletRequest http = currentRequest();
+        return completeSsoLogin(http, idle);
+    }
+
+    /** lognPssbYn === "true"만 대체. null/"false"/그 외는 SSO. */
+    private static boolean isAlternateLogin(RsaKyprResponse rsa) {
+        String yn = rsa != null ? trimToNull(rsa.getLognPssbYn()) : null;
+        return "true".equalsIgnoreCase(yn);
+    }
+
+    /**
+     * Header(SM_USER, SM_SERVERSESSIONID) → IAM → 세션 → JWT.
+     * {@code /session/login}(JSON) · {@code /session/sso}(redirect) 공통.
+     */
+    private SessionResponse completeSsoLogin(HttpServletRequest http, Integer idleTimeoutMinutes) {
         String ip = clientIpResolver.resolve(http);
-        String smSessionId = ssoUserResolver.resolveSmServerSessionId(
-                http, request != null ? request.getSmServerSessionId() : null);
-        String userId = ssoUserResolver.resolveUserId(http);
-        Integer idleReq = request != null ? request.getIdleTimeoutMinutes() : null;
+        String smSessionId = ssoUserResolver.resolveSmServerSessionIdFromHeader(http);
+        String userId = ssoUserResolver.resolveUserIdFromHeader(http);
 
         if (smSessionId == null) {
             saveFail(UserSessionEntity.LOGIN_TYPE_SSO, userId, null, ip,
@@ -97,18 +162,22 @@ public class SessionServiceImpl implements SessionService {
         }
         if (userId == null) {
             saveFail(UserSessionEntity.LOGIN_TYPE_SSO, null, null, ip,
-                    "SSO_USER_MISSING", "SM_USER header/cookie is missing");
+                    "SSO_USER_MISSING", "SM_USER is missing");
             throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "SSO_USER_MISSING");
         }
 
-        SessionUserInfo user = new SessionUserInfo();
-        user.setEmnb(userId);
-        return completeLogin(UserSessionEntity.LOGIN_TYPE_SSO, user, ip, idleReq);
+        UserSearchResponse iamUser = searchIamUser(userId);
+        SessionUserInfo user = toSessionUser(userId, iamUser);
+        CreatedSession created = createActiveSession(
+                UserSessionEntity.LOGIN_TYPE_SSO, user, ip, idleTimeoutMinutes, iamUser);
+        LastLogin prev = findPreviousSuccess(user.getEmnb(), created.session.getSessId());
+        SessionResponse ok = issueLoginResponse(created.session, user, iamUser, prev, created.displaced);
+        log.info("[session] SSO login ok sessId={} displaced={} iam={}",
+                created.session.getSessId(), created.displaced, iamUser != null);
+        return ok;
     }
 
-    @Override
-    @Transactional
-    public SessionResponse loginAlternate(@RequestBody SessionLoginRequest request) {
+    private SessionResponse loginAlternate(SessionLoginRequest request) {
         HttpServletRequest http = currentRequest();
         String ip = clientIpResolver.resolve(http);
         String emnb = request != null ? trimToNull(request.getEmnb()) : null;
@@ -140,9 +209,6 @@ public class SessionServiceImpl implements SessionService {
         // 스텁(빈 응답)은 개발 편의상 성공으로 간주. 실연동 시 01만 성공.
         boolean ok = code == null || ESB_OK.equals(code);
         if (!ok || ESB_FAIL.equals(code)) {
-            // reason_code 에 ESB 오류코드(rspnMsgeUniqid) 우선 저장
-            // COME0157/0162/0163/0121:해당아이디없음, COMV0118:비밀번호값없음,
-            // COME0303:5회잠김, COME0304:비밀번호오류(횟수포함) 등
             String reasonCode = uniqid != null ? uniqid : "ALT_ESB_AUTH_FAIL";
             String reasonMsg = msge != null ? msge : "로그인 처리 중 에러 발생";
             saveFail(UserSessionEntity.LOGIN_TYPE_ALTERNATE, emnb, null, ip,
@@ -160,8 +226,16 @@ public class SessionServiceImpl implements SessionService {
         }
 
         SessionUserInfo user = fromCtfn(emnb, ctfn);
-        SessionResponse okResp = completeLogin(
-                UserSessionEntity.LOGIN_TYPE_ALTERNATE, user, ip, request.getIdleTimeoutMinutes());
+        UserSearchResponse iamUser = searchIamUser(emnb);
+        mergeIamIntoUser(user, iamUser);
+        CreatedSession created = createActiveSession(
+                UserSessionEntity.LOGIN_TYPE_ALTERNATE,
+                user,
+                ip,
+                request.getIdleTimeoutMinutes(),
+                iamUser);
+        LastLogin prev = findPreviousSuccess(user.getEmnb(), created.session.getSessId());
+        SessionResponse okResp = issueLoginResponse(created.session, user, iamUser, prev, created.displaced);
         okResp.setRspnCodeVal(code != null ? code : ESB_OK);
         return okResp;
     }
@@ -253,11 +327,16 @@ public class SessionServiceImpl implements SessionService {
         return response;
     }
 
-    private SessionResponse completeLogin(
+    /**
+     * 활성 세션 생성. sessionToken은 opaque UUID.
+     * IAM 조회 결과는 snapshot·JWT {@code iam} claim에 함께 저장.
+     */
+    private CreatedSession createActiveSession(
             String loginType,
             SessionUserInfo user,
             String ip,
-            Integer idleTimeoutMinutes) {
+            Integer idleTimeoutMinutes,
+            UserSearchResponse iamUser) {
 
         String userId = user != null ? trimToNull(user.getEmnb()) : null;
         if (userId == null) {
@@ -265,16 +344,16 @@ public class SessionServiceImpl implements SessionService {
         }
         String userName = user != null ? trimToNull(user.getEmpeNm()) : null;
 
-        LastLogin prev = findPreviousSuccess(userId);
         boolean displaced = displaceActive(userId);
 
         Date now = new Date();
         int idle = idlePolicy.clampIdleMinutes(idleTimeoutMinutes);
+        String token = UUID.randomUUID().toString().replace("-", "");
 
         UserSessionEntity session = new UserSessionEntity();
         session.setResult(UserSessionEntity.RESULT_SUCCESS);
         session.setStatus(UserSessionEntity.STATUS_ACTIVE);
-        session.setSessionToken(UUID.randomUUID().toString().replace("-", ""));
+        session.setSessionToken(token);
         session.setUserId(userId);
         session.setUserName(userName);
         session.setLoginType(loginType);
@@ -283,14 +362,78 @@ public class SessionServiceImpl implements SessionService {
         session.setLoginAt(now);
         session.setLastSeenAt(now);
         session.setIdleTimeoutMinutes(idle);
-        session.setUserSnapshotJson(writeSnapshot(user));
+        session.setUserSnapshotJson(writeSnapshot(user, iamUser));
         sessionRepository.save(session);
+        return new CreatedSession(session, displaced);
+    }
 
-        String jwt = jwtSessionTokenService.issue(session, userClaims(user));
+    private SessionResponse issueLoginResponse(
+            UserSessionEntity session,
+            SessionUserInfo user,
+            UserSearchResponse iamUser,
+            LastLogin prev,
+            boolean displaced) {
+        String jwt = jwtSessionTokenService.issue(session, tokenClaims(user, iamUser));
         SessionResponse response = toActiveResponse(session, prev, displaced, true);
         response.setAccessToken(jwt);
+        response.setSessionToken(null);
         response.setUser(user);
         return response;
+    }
+
+    /** 사번으로 IAM 사용자 조회. 실패 시 null (로그인 자체는 계속). */
+    private UserSearchResponse searchIamUser(String emnb) {
+        String id = trimToNull(emnb);
+        if (id == null) {
+            return null;
+        }
+        try {
+            UserSearchRequest req = new UserSearchRequest();
+            req.setHndrEmnb(id);
+            return iamIntegrationService.searchUser(req);
+        } catch (Exception e) {
+            log.warn("[session] IAM searchUser failed emnb={}: {}", id, e.toString());
+            return null;
+        }
+    }
+
+    private SessionUserInfo toSessionUser(String emnb, UserSearchResponse iam) {
+        SessionUserInfo user = new SessionUserInfo();
+        user.setEmnb(emnb);
+        mergeIamIntoUser(user, iam);
+        return user;
+    }
+
+    private void mergeIamIntoUser(SessionUserInfo user, UserSearchResponse iam) {
+        if (user == null || iam == null) {
+            return;
+        }
+        if (trimToNull(iam.getHndrNm()) != null) {
+            user.setEmpeNm(iam.getHndrNm());
+        }
+        if (trimToNull(iam.getHndrEmnb()) != null) {
+            user.setEmnb(iam.getHndrEmnb());
+        }
+    }
+
+    /** JWT claims: 기존 사용자 필드 + IAM {@code searchUser} 전체 응답({@code iam}). */
+    private Map<String, Object> tokenClaims(SessionUserInfo user, UserSearchResponse iamUser) {
+        Map<String, Object> claims = new HashMap<>();
+        if (user != null) {
+            @SuppressWarnings("unchecked")
+            Map<String, Object> base = objectMapper.convertValue(user, Map.class);
+            if (base != null) {
+                base.forEach((k, v) -> {
+                    if (k != null && v != null && !"iam".equals(k)) {
+                        claims.put(k, v);
+                    }
+                });
+            }
+        }
+        if (iamUser != null) {
+            claims.put("iam", iamUser);
+        }
+        return claims;
     }
 
     /** @return 기존 ACTIVE 세션을 DISPLACE 했으면 true */
@@ -306,6 +449,7 @@ public class SessionServiceImpl implements SessionService {
             active.setLogoutAt(now);
             active.setReasonCode("DISPLACED");
             active.setReasonMsg("Displaced by new login");
+            active.setSessionToken(null);
             sessionRepository.save(active);
         }
         return true;
@@ -415,14 +559,9 @@ public class SessionServiceImpl implements SessionService {
             response.setLastLoginAt(prev.at);
             response.setLastLoginIp(prev.ip);
         } else {
-            // 현재가 최초면 현재 로그인 정보를 최종으로 노출
             response.setLastLoginAt(response.getLoginAt());
             response.setLastLoginIp(response.getLoginIp());
         }
-    }
-
-    private LastLogin findPreviousSuccess(String userId) {
-        return findPreviousSuccess(userId, null);
     }
 
     private LastLogin findPreviousSuccess(String userId, Long excludeSessId) {
@@ -463,27 +602,14 @@ public class SessionServiceImpl implements SessionService {
         return user;
     }
 
-    private Map<String, Object> userClaims(SessionUserInfo user) {
-        Map<String, Object> claims = new HashMap<>();
-        if (user == null) {
-            return claims;
-        }
-        put(claims, "belnOrgnCode", user.getBelnOrgnCode());
-        put(claims, "belnOrgnNm", user.getBelnOrgnNm());
-        put(claims, "mailAddr", user.getMailAddr());
-        put(claims, "rsofCode", user.getRsofCode());
-        return claims;
-    }
-
-    private static void put(Map<String, Object> map, String key, String value) {
-        if (value != null && !value.isBlank()) {
-            map.put(key, value);
-        }
-    }
-
-    private String writeSnapshot(SessionUserInfo user) {
+    private String writeSnapshot(SessionUserInfo user, UserSearchResponse iamUser) {
         try {
-            return objectMapper.writeValueAsString(user);
+            Map<String, Object> snap = new HashMap<>();
+            snap.put("user", user);
+            if (iamUser != null) {
+                snap.put("iam", iamUser);
+            }
+            return objectMapper.writeValueAsString(snap);
         } catch (Exception e) {
             return null;
         }
@@ -497,6 +623,11 @@ public class SessionServiceImpl implements SessionService {
             return user;
         }
         try {
+            @SuppressWarnings("unchecked")
+            Map<String, Object> snap = objectMapper.readValue(session.getUserSnapshotJson(), Map.class);
+            if (snap != null && snap.containsKey("user")) {
+                return objectMapper.convertValue(snap.get("user"), SessionUserInfo.class);
+            }
             return objectMapper.readValue(session.getUserSnapshotJson(), SessionUserInfo.class);
         } catch (Exception e) {
             SessionUserInfo user = new SessionUserInfo();
@@ -507,9 +638,136 @@ public class SessionServiceImpl implements SessionService {
     }
 
     private static HttpServletRequest currentRequest() {
-        ServletRequestAttributes attrs =
-                (ServletRequestAttributes) RequestContextHolder.getRequestAttributes();
+        ServletRequestAttributes attrs = (ServletRequestAttributes) RequestContextHolder.getRequestAttributes();
         return attrs != null ? attrs.getRequest() : null;
+    }
+
+    /** SSO 성공: 302 + #accessToken. Location 은 반드시 uengine.process.service.url 절대경로. */
+    private ResponseEntity<Void> redirectSsoSuccess(
+            HttpServletRequest request, String redirectUrlParam, String accessToken, boolean displaced) {
+        String target = requireAbsoluteRedirect(redirectUrlParam, sessionProperties.getSso().getRedirectSuccessPath());
+        target = appendQuery(target, "sso", "ok");
+        if (displaced) {
+            target = appendQuery(target, "displaced", "1");
+        }
+        if (accessToken != null && !accessToken.isBlank()) {
+            target = appendHashParam(target, "accessToken", accessToken);
+        }
+        return redirectFound(target);
+    }
+
+    private ResponseEntity<Void> redirectSsoFailure(
+            HttpServletRequest request, String reasonCode, String redirectUrlParam) {
+        String target = requireAbsoluteRedirect(redirectUrlParam, sessionProperties.getSso().getRedirectFailPath());
+        if (reasonCode != null && !reasonCode.isBlank()) {
+            target = appendQuery(target, "reason", reasonCode);
+        }
+        return redirectFound(target);
+    }
+
+    private static ResponseEntity<Void> redirectFound(String location) {
+        HttpHeaders headers = new HttpHeaders();
+        headers.setLocation(URI.create(location));
+        return new ResponseEntity<>(headers, HttpStatus.FOUND);
+    }
+
+    /**
+     * 상대경로 Location 금지.
+     * baseUrl 없으면 브라우저가 SSO Host(nssodev)에 그대로 남음.
+     */
+    private String requireAbsoluteRedirect(String requested, String defaultPath) {
+        String base = resolveWebBaseUrl();
+        if (base == null) {
+            throw new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR,
+                    "UENGINE_PROCESS_SERVICE_URL_REQUIRED");
+        }
+        String safeDefault = base + normalizeRedirectPath(defaultPath);
+        String candidate = trimToNull(requested);
+        if (candidate == null) {
+            return safeDefault;
+        }
+        if (candidate.startsWith("/") && !candidate.startsWith("//")) {
+            return base + candidate;
+        }
+        if (candidate.equals(base) || candidate.startsWith(base + "/")) {
+            return candidate;
+        }
+        log.warn("[session] redirect_url 거부(base 불일치) requested={} → {}", candidate, safeDefault);
+        return safeDefault;
+    }
+
+    /** {@code uengine.process.service.url} 만. Host 추론 없음. */
+    private String resolveWebBaseUrl() {
+        String configured = trimToNull(baseUrl);
+        if (configured != null) {
+            return stripTrailingSlash(configured);
+        }
+        log.error("[session] uengine.process.service.url 미설정. "
+                + "UENGINE_PROCESS_SERVICE_URL=https://<화면호스트> 필요 (nssodev 금지)");
+        return null;
+    }
+
+    private static String normalizeRedirectPath(String path) {
+        String p = trimToNull(path);
+        if (p == null) {
+            return "/auth/login";
+        }
+        return p.startsWith("/") ? p : "/" + p;
+    }
+
+    private static String appendQuery(String url, String key, String value) {
+        String encKey = URLEncoder.encode(key, StandardCharsets.UTF_8);
+        String encVal = URLEncoder.encode(value, StandardCharsets.UTF_8);
+        int hash = url.indexOf('#');
+        String before = hash >= 0 ? url.substring(0, hash) : url;
+        String after = hash >= 0 ? url.substring(hash) : "";
+        char sep = before.contains("?") ? '&' : '?';
+        return before + sep + encKey + '=' + encVal + after;
+    }
+
+    private static String appendHashParam(String url, String key, String value) {
+        String encKey = URLEncoder.encode(key, StandardCharsets.UTF_8);
+        String encVal = URLEncoder.encode(value, StandardCharsets.UTF_8);
+        int hash = url.indexOf('#');
+        if (hash < 0) {
+            return url + '#' + encKey + '=' + encVal;
+        }
+        String before = url.substring(0, hash + 1);
+        String frag = url.substring(hash + 1);
+        if (frag.isEmpty()) {
+            return before + encKey + '=' + encVal;
+        }
+        return before + frag + '&' + encKey + '=' + encVal;
+    }
+
+    private static String stripTrailingSlash(String value) {
+        if (value.endsWith("/") && value.length() > 1) {
+            return value.substring(0, value.length() - 1);
+        }
+        return value;
+    }
+
+    /** SSO 로그인 디버그용: 핵심 헤더 + 전체 헤더를 남긴다. */
+    private static void logSsoRequestHeaders(HttpServletRequest http) {
+        if (http == null) {
+            log.info("[session] SSO headers=(no request)");
+            return;
+        }
+        StringBuilder all = new StringBuilder();
+        Enumeration<String> names = http.getHeaderNames();
+        while (names != null && names.hasMoreElements()) {
+            String name = names.nextElement();
+            if (all.length() > 0) {
+                all.append(", ");
+            }
+            all.append(name).append('=').append(http.getHeader(name));
+        }
+        log.info("[session] SSO headers focus SM_USER={} SM_SERVERSESSIONID={} X-Forwarded-For={} X-Real-IP={} | all={}",
+                http.getHeader("SM_USER"),
+                http.getHeader("SM_SERVERSESSIONID"),
+                http.getHeader("X-Forwarded-For"),
+                http.getHeader("X-Real-IP"),
+                all.length() > 0 ? all : "(none)");
     }
 
     private static String trimToNull(String value) {
@@ -527,6 +785,16 @@ public class SessionServiceImpl implements SessionService {
         return value.length() <= max ? value : value.substring(0, max);
     }
 
+    private static final class CreatedSession {
+        private final UserSessionEntity session;
+        private final boolean displaced;
+
+        private CreatedSession(UserSessionEntity session, boolean displaced) {
+            this.session = session;
+            this.displaced = displaced;
+        }
+    }
+
     private static final class LastLogin {
         private final Date at;
         private final String ip;
@@ -537,3 +805,4 @@ public class SessionServiceImpl implements SessionService {
         }
     }
 }
+

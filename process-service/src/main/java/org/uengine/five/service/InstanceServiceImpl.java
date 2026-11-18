@@ -1048,6 +1048,9 @@ public class InstanceServiceImpl implements InstanceService {
         try { oldValue = instance.get("", varName); } catch (Exception ignore) { }
         Serializable value = arrayObjectMapper.readValue(json, Serializable.class);
         instance.set("", varName, value);
+        if (instance instanceof JPAProcessInstance jpa) {
+            processInstanceAttributeMapper.applyOne(jpa.getProcessInstanceEntity(), varName, value);
+        }
         // if (instanceAuditRecorder != null) instanceAuditRecorder.recordVariableChange(instance, varName, oldValue, value, null);
     }
 

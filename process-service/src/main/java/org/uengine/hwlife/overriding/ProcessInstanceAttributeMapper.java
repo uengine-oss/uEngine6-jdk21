@@ -43,6 +43,28 @@ public class ProcessInstanceAttributeMapper {
         applyEsbHeaderInitiator(instance, payload);
     }
 
+    /** UI {@code setVariable}용. 인스턴스 속성이 아니면 no-op. */
+    public boolean applyOne(ProcessInstanceEntity instance, String varName, Object value) {
+        if (instance == null || varName == null) {
+            return false;
+        }
+        switch (varName) {
+            case "custId" -> instance.setCustId(text(value));
+            case "loanCntcNo" -> instance.setLoanCntcNo(text(value));
+            case "fncgBswrDvsnCode" -> instance.setFncgBswrDvsnCode(text(value));
+            case "loanCustClsfCode" -> instance.setLoanCustClsfCode(text(value));
+            case "loanSubjDvsnCode" -> instance.setLoanSubjDvsnCode(text(value));
+            case "fncgMneyUsagDetlCode" -> instance.setFncgMneyUsagDetlCode(text(value));
+            case "bpmBswrClsfCode" -> instance.setBswrClsfCode(text(value));
+            case "bswrCntn" -> instance.setInfo(text(value));
+            case "loanHopeDate" -> instance.setLoanHopeDate(date(value));
+            default -> {
+                return false;
+            }
+        }
+        return true;
+    }
+
     /**
      * 이벤트 inbox payload 의 {@code esbHeader} 로 최초 담당자(init) 필드를 설정한다.
      * 인스턴스 생성 시점({@code InstanceServiceImpl#start}) 에만 적용되며,

@@ -7,7 +7,17 @@ import org.uengine.hwlife.session.config.SessionProperties;
 import org.uengine.hwlife.session.entity.UserSessionEntity;
 
 /**
- * SSO 세션 증거(SMSESSION 쿠키 · SM_USER 헤더)로 서비스 세션 유효성을 판정한다.
+ * SSO 세션 증거로 서비스 세션 유효성을 판정한다.
+ *
+ * <p>Gateway 없음·Header는 {@code /session/sso} 1회만 주입되는 전제.
+ * 이후 {@code check}/{@code extend}/업무 API는 토큰만 사용하므로,
+ * SM Header/쿠키 부재만으로 세션을 종료하지 않는다.</p>
+ *
+ * <ul>
+ *   <li>{@code SMSESSION=LOGGEDOFF} 이면 종료</li>
+ *   <li>{@code SM_USER}가 있고 세션 사번과 다르면 종료</li>
+ *   <li>그 외(증거 없음 포함) → 유효 (DB/JWT 기준)</li>
+ * </ul>
  */
 @Component
 public class SsoSessionEvidenceChecker {
@@ -27,20 +37,23 @@ public class SsoSessionEvidenceChecker {
         if (session == null || !UserSessionEntity.LOGIN_TYPE_SSO.equals(session.getLoginType())) {
             return null;
         }
+
         String cookieName = properties.getSso().getSessionCookie();
         String logoutValue = properties.getSso().getLogoutCookieValue();
         String smSession = readCookie(request, cookieName);
-        if (smSession == null || smSession.isBlank()
-                || (logoutValue != null && logoutValue.equalsIgnoreCase(smSession.trim()))) {
+
+        if (smSession != null && logoutValue != null
+                && logoutValue.equalsIgnoreCase(smSession.trim())) {
             return "SSO_SESSION_ENDED";
         }
-        String headerUser = userResolver.resolveUserId(request);
-        if (headerUser == null) {
+
+        String smUser = userResolver.resolveUserId(request);
+        if (smUser != null
+                && session.getUserId() != null
+                && !session.getUserId().equals(smUser)) {
             return "SSO_SESSION_ENDED";
         }
-        if (session.getUserId() != null && !session.getUserId().equals(headerUser)) {
-            return "SSO_SESSION_ENDED";
-        }
+
         return null;
     }
 

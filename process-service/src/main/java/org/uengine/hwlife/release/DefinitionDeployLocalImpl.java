@@ -1,7 +1,9 @@
 package org.uengine.hwlife.release;
 
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -9,6 +11,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.web.server.ResponseStatusException;
+import org.uengine.five.deploy.BusinessRuleDeployFiles;
 import org.uengine.five.deploy.VersionedBpmnFiles;
 import org.uengine.five.dto.deploy.ReleaseApplyItemResult;
 import org.uengine.five.dto.deploy.ReleaseApplyRequest;
@@ -25,6 +28,9 @@ import org.uengine.modeling.resource.ResourceManager;
  * 공유 {@code uengine.definition.basePath} 에서 배포 요청/적용을 인프로세스로 처리한다.
  * Feign/definition-service 네트워크 호출 없음.
  * 권한 검사는 {@link org.uengine.hwlife.authorization.AuthorizationFacadeService}.
+ *
+ * <p>BPMN: archive 최고 버전 → deploy-request/{path}/{version}.bpmn
+ * <p>Rule: definitions 현재본 + versions 최고 버전 → deploy-request/businessRules/... 동일 구조
  */
 @Service
 public class DefinitionDeployLocalImpl implements DefinitionDeployService {
@@ -47,8 +53,9 @@ public class DefinitionDeployLocalImpl implements DefinitionDeployService {
     @Override
     public ReleaseListResponse listDeployRequests() throws Exception {
         ReleaseListResponse response = new ReleaseListResponse();
-        response.setDefinitionPaths(
-                VersionedBpmnFiles.listDefinitionPaths(basePath, VersionedBpmnFiles.ROOT_DEPLOY_REQUEST));
+        response.setDefinitionPaths(mergePaths(
+                VersionedBpmnFiles.listDefinitionPaths(basePath, VersionedBpmnFiles.ROOT_DEPLOY_REQUEST),
+                BusinessRuleDeployFiles.listRuleDefinitionPaths(basePath, VersionedBpmnFiles.ROOT_DEPLOY_REQUEST)));
         return response;
     }
 
@@ -58,7 +65,14 @@ public class DefinitionDeployLocalImpl implements DefinitionDeployService {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "definitionPath is required");
         }
 
-        String path = VersionedBpmnFiles.normalizeDefinitionPath(request.getDefinitionPath());
+        if (BusinessRuleDeployFiles.isRuleDefinitionPath(request.getDefinitionPath())) {
+            return createRuleDeployRequest(request.getDefinitionPath());
+        }
+        return createBpmnDeployRequest(request.getDefinitionPath());
+    }
+
+    private ReleaseRequestCreateResult createBpmnDeployRequest(String definitionPath) throws Exception {
+        String path = VersionedBpmnFiles.normalizeDefinitionPath(definitionPath);
         ReleaseRequestCreateResult result = new ReleaseRequestCreateResult();
         result.setDefinitionPath(path);
 
@@ -88,10 +102,53 @@ public class DefinitionDeployLocalImpl implements DefinitionDeployService {
         return result;
     }
 
+    private ReleaseRequestCreateResult createRuleDeployRequest(String definitionPath) throws Exception {
+        String path = BusinessRuleDeployFiles.normalizeRuleDefinitionPath(definitionPath);
+        String ruleId = BusinessRuleDeployFiles.ruleIdFromDefinitionPath(path);
+        ReleaseRequestCreateResult result = new ReleaseRequestCreateResult();
+        result.setDefinitionPath(path);
+
+        if (ruleId == null || ruleId.isBlank()) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "rule id is required");
+        }
+
+        try {
+            String currentBody = BusinessRuleDeployFiles.readCurrentRule(
+                    basePath, VersionedBpmnFiles.ROOT_DEFINITIONS, ruleId);
+
+            String version = BusinessRuleDeployFiles
+                    .findHighestVersion(basePath, VersionedBpmnFiles.ROOT_DEFINITIONS, ruleId)
+                    .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND,
+                            "No versioned rule under definitions/businessRules/" + ruleId + "/versions"));
+
+            String versionBody = BusinessRuleDeployFiles.readVersionRule(
+                    basePath, VersionedBpmnFiles.ROOT_DEFINITIONS, ruleId, version);
+
+            BusinessRuleDeployFiles.writeCurrentRule(
+                    basePath, VersionedBpmnFiles.ROOT_DEPLOY_REQUEST, ruleId, currentBody);
+            BusinessRuleDeployFiles.writeVersionRule(
+                    basePath, VersionedBpmnFiles.ROOT_DEPLOY_REQUEST, ruleId, version, versionBody);
+
+            result.setVersion(version);
+            result.setSuccess(true);
+            log.info("Rule deploy request stored: path={}, version={}", path, version);
+        } catch (ResponseStatusException e) {
+            throw e;
+        } catch (Exception e) {
+            log.warn("Rule release request failed: path={}", path, e);
+            throw new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR,
+                    e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName(), e);
+        }
+
+        return result;
+    }
+
     @Override
     public ReleaseListResponse listDeployApplies() throws Exception {
         ReleaseListResponse response = new ReleaseListResponse();
-        response.setDefinitionPaths(VersionedBpmnFiles.listDefinitionPaths(basePath));
+        response.setDefinitionPaths(mergePaths(
+                VersionedBpmnFiles.listDefinitionPaths(basePath),
+                BusinessRuleDeployFiles.listRuleDefinitionPaths(basePath, VersionedBpmnFiles.ROOT_DEPLOY_APPLY)));
         return response;
     }
 
@@ -108,7 +165,11 @@ public class DefinitionDeployLocalImpl implements DefinitionDeployService {
                 throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
                         "definitionPaths contains blank path.");
             }
-            targets.add(VersionedBpmnFiles.normalizeDefinitionPath(raw));
+            if (BusinessRuleDeployFiles.isRuleDefinitionPath(raw)) {
+                targets.add(BusinessRuleDeployFiles.normalizeRuleDefinitionPath(raw));
+            } else {
+                targets.add(VersionedBpmnFiles.normalizeDefinitionPath(raw));
+            }
         }
 
         ReleaseApplyResponse response = new ReleaseApplyResponse();
@@ -116,7 +177,9 @@ public class DefinitionDeployLocalImpl implements DefinitionDeployService {
         int success = 0;
 
         for (String path : targets) {
-            ReleaseApplyItemResult item = applyOne(path);
+            ReleaseApplyItemResult item = BusinessRuleDeployFiles.isRuleDefinitionPath(path)
+                    ? applyOneRule(path)
+                    : applyOneBpmn(path);
             results.add(item);
             if (item.isSuccess()) {
                 success++;
@@ -130,7 +193,7 @@ public class DefinitionDeployLocalImpl implements DefinitionDeployService {
         return response;
     }
 
-    private ReleaseApplyItemResult applyOne(String definitionPath) {
+    private ReleaseApplyItemResult applyOneBpmn(String definitionPath) {
         ReleaseApplyItemResult result = new ReleaseApplyItemResult();
         String path = VersionedBpmnFiles.normalizeDefinitionPath(definitionPath);
         result.setDefinitionPath(path);
@@ -181,6 +244,81 @@ public class DefinitionDeployLocalImpl implements DefinitionDeployService {
         return result;
     }
 
+    private ReleaseApplyItemResult applyOneRule(String definitionPath) {
+        ReleaseApplyItemResult result = new ReleaseApplyItemResult();
+        String path = BusinessRuleDeployFiles.normalizeRuleDefinitionPath(definitionPath);
+        String ruleId = BusinessRuleDeployFiles.ruleIdFromDefinitionPath(path);
+        result.setDefinitionPath(path);
+
+        String previousCurrent = null;
+        String previousVersion = null;
+        String previousVersionBody = null;
+        boolean hadPreviousCurrent = false;
+        boolean wroteCurrent = false;
+        boolean wroteVersion = false;
+        String stagedVersion = null;
+
+        try {
+            String currentBody = BusinessRuleDeployFiles.readCurrentRule(
+                    basePath, VersionedBpmnFiles.ROOT_DEPLOY_APPLY, ruleId);
+
+            stagedVersion = BusinessRuleDeployFiles
+                    .findHighestVersion(basePath, VersionedBpmnFiles.ROOT_DEPLOY_APPLY, ruleId)
+                    .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND,
+                            "No versioned rule under deploy-apply/businessRules/" + ruleId + "/versions"));
+
+            String versionBody = BusinessRuleDeployFiles.readVersionRule(
+                    basePath, VersionedBpmnFiles.ROOT_DEPLOY_APPLY, ruleId, stagedVersion);
+
+            hadPreviousCurrent = BusinessRuleDeployFiles.definitionsCurrentExists(basePath, ruleId);
+            if (hadPreviousCurrent) {
+                previousCurrent = BusinessRuleDeployFiles.readCurrentRule(
+                        basePath, VersionedBpmnFiles.ROOT_DEFINITIONS, ruleId);
+            }
+            previousVersion = BusinessRuleDeployFiles
+                    .findHighestVersion(basePath, VersionedBpmnFiles.ROOT_DEFINITIONS, ruleId)
+                    .orElse(null);
+            if (previousVersion != null) {
+                previousVersionBody = BusinessRuleDeployFiles.readVersionRule(
+                        basePath, VersionedBpmnFiles.ROOT_DEFINITIONS, ruleId, previousVersion);
+            }
+
+            saveRuleDefinition(ruleId, currentBody);
+            wroteCurrent = true;
+            saveRuleVersion(ruleId, stagedVersion, versionBody);
+            wroteVersion = true;
+
+            BusinessRuleDeployFiles.deleteRuleStagingTree(
+                    basePath, VersionedBpmnFiles.ROOT_DEPLOY_APPLY, ruleId);
+
+            result.setVersion(stagedVersion);
+            result.setSuccess(true);
+            log.info(
+                    "Rule deploy apply ok: path={}, stagedVersion={}, created={}, deployApplyDeleted=true",
+                    path, stagedVersion, !hadPreviousCurrent);
+        } catch (Exception e) {
+            String message = extractMessage(e);
+            try {
+                rollbackRuleAfterFailure(
+                        ruleId,
+                        previousCurrent,
+                        hadPreviousCurrent,
+                        previousVersion,
+                        previousVersionBody,
+                        wroteCurrent,
+                        wroteVersion,
+                        stagedVersion);
+            } catch (Exception rollbackError) {
+                log.error("Rule deploy apply rollback failed: path={}", path, rollbackError);
+                message = message + "; rollback also failed: " + extractMessage(rollbackError);
+            }
+            result.setSuccess(false);
+            result.setErrorMessage(message);
+            log.warn("Rule deploy apply failed (rolled back): path={}, reason={}", path, message);
+        }
+        return result;
+    }
+
     /**
      * definitions + archive 저장. ResourceManager 경유로 CachedResourceManager 캐시와 일치시킨다.
      */
@@ -192,6 +330,21 @@ public class DefinitionDeployLocalImpl implements DefinitionDeployService {
         DefaultResource definitionResource = new DefaultResource(
                 VersionedBpmnFiles.ROOT_DEFINITIONS + "/" + path);
         resourceManager.save(definitionResource, body != null ? body : "");
+    }
+
+    private void saveRuleDefinition(String ruleId, String body) throws Exception {
+        DefaultResource definitionResource = new DefaultResource(
+                VersionedBpmnFiles.ROOT_DEFINITIONS + "/"
+                        + BusinessRuleDeployFiles.ROOT_BUSINESS_RULES + "/" + ruleId + ".rule");
+        resourceManager.save(definitionResource, body != null ? body : "");
+    }
+
+    private void saveRuleVersion(String ruleId, String version, String body) throws Exception {
+        DefaultResource versionResource = new DefaultResource(
+                VersionedBpmnFiles.ROOT_DEFINITIONS + "/"
+                        + BusinessRuleDeployFiles.ROOT_BUSINESS_RULES + "/" + ruleId
+                        + "/versions/" + version + ".rule");
+        resourceManager.save(versionResource, body != null ? body : "");
     }
 
     private void rollbackAfterFailure(
@@ -222,6 +375,52 @@ public class DefinitionDeployLocalImpl implements DefinitionDeployService {
                     "Rolled back new definition file for {}; event_mapping rows may remain until next successful deploy",
                     path);
         }
+    }
+
+    private void rollbackRuleAfterFailure(
+            String ruleId,
+            String previousCurrent,
+            boolean hadPreviousCurrent,
+            String previousVersion,
+            String previousVersionBody,
+            boolean wroteCurrent,
+            boolean wroteVersion,
+            String stagedVersion) throws Exception {
+
+        if (wroteVersion && stagedVersion != null
+                && (previousVersion == null || !previousVersion.equals(stagedVersion))) {
+            DefaultResource stagedVersionResource = new DefaultResource(
+                    VersionedBpmnFiles.ROOT_DEFINITIONS + "/"
+                            + BusinessRuleDeployFiles.ROOT_BUSINESS_RULES + "/" + ruleId
+                            + "/versions/" + stagedVersion + ".rule");
+            resourceManager.delete(stagedVersionResource);
+        }
+
+        if (wroteVersion && previousVersion != null && previousVersionBody != null) {
+            saveRuleVersion(ruleId, previousVersion, previousVersionBody);
+        }
+
+        if (hadPreviousCurrent && previousCurrent != null) {
+            saveRuleDefinition(ruleId, previousCurrent);
+        } else if (!hadPreviousCurrent && wroteCurrent) {
+            DefaultResource definitionResource = new DefaultResource(
+                    VersionedBpmnFiles.ROOT_DEFINITIONS + "/"
+                            + BusinessRuleDeployFiles.ROOT_BUSINESS_RULES + "/" + ruleId + ".rule");
+            resourceManager.delete(definitionResource);
+        }
+    }
+
+    private static List<String> mergePaths(List<String> bpmnPaths, List<String> rulePaths) {
+        Set<String> merged = new LinkedHashSet<>();
+        if (bpmnPaths != null) {
+            merged.addAll(bpmnPaths);
+        }
+        if (rulePaths != null) {
+            merged.addAll(rulePaths);
+        }
+        List<String> sorted = new ArrayList<>(merged);
+        sorted.sort(String::compareTo);
+        return sorted;
     }
 
     private static String extractMessage(Exception e) {
