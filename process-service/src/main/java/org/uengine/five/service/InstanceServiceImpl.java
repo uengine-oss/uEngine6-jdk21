@@ -153,6 +153,7 @@ import com.fasterxml.jackson.databind.node.ValueNode;
 public class InstanceServiceImpl implements InstanceService {
 
     private static final Logger log = LoggerFactory.getLogger(InstanceServiceImpl.class);
+    private static final String SIMULATION_EVENT_SCOPE = "__simulationEvent";
 
     @Autowired
     DefinitionServiceUtil definitionService;
@@ -262,6 +263,7 @@ public class InstanceServiceImpl implements InstanceService {
     @ProcessTransactional
     public InstanceResource start(@RequestBody ProcessExecutionCommand command) throws Exception {
 
+        String simulationActor = UserContext.getThreadLocalInstance().getUserId();
         // FIXME: remove me
         String userId = SecurityAwareServletFilter.getUserId();
         GlobalContext.setUserId(userId);
@@ -357,6 +359,10 @@ public class InstanceServiceImpl implements InstanceService {
                 }
 
                 ((JPAProcessInstance) instance).getProcessInstanceEntity().setDefVerId(processDefinition.getVersion());
+                if (simulation) {
+                    instance.setProperty(SIMULATION_EVENT_SCOPE, DefaultProcessInstance.SIMULATIONPROCESS,
+                            simulationActor);
+                }
                 // instance.setDefinitionVersionId(processDefinition.getVersion());
                 executeWithInitiationPermission(instance, simulation);
                 if (definitionXml != null && !definitionXml.isEmpty()) {
@@ -629,10 +635,21 @@ public class InstanceServiceImpl implements InstanceService {
     @ProcessTransactional(readOnly = true)
     public Vector getEventList(@PathVariable("instanceId") String instanceId) throws Exception {
         ProcessInstance instance = getProcessInstanceLocal(instanceId);
-        Vector messageListener = (Vector) instance.getMessageListeners("event");
         Vector<Map<String, String>> eventList = new Vector<>();
+        if (isSimulationEventOwner(instance)) {
+            for (Object activity : instance.getProcessDefinition().getChildActivities()) {
+                if (activity instanceof Event event && isWaitingSimulationEvent(instance, event)) {
+                    eventList.add(Map.of("tracingTag", event.getTracingTag(), "name",
+                            event.getName() == null ? event.getTracingTag() : event.getName(),
+                            "type", event.getClass().getSimpleName().replace("Event", ""), "simulationEvent", "true"));
+                }
+            }
+        }
+
+        Vector messageListener = (Vector) instance.getMessageListeners("event");
         for (Object listener : messageListener) {
             String eventListener = (String) listener;
+            if (eventList.stream().anyMatch(event -> eventListener.equals(event.get("tracingTag")))) continue;
             Activity act = instance.getProcessDefinition().getActivity(eventListener);
             if (!instance.getStatus(eventListener).equals("Running"))
                 continue;
@@ -648,6 +665,21 @@ public class InstanceServiceImpl implements InstanceService {
         }
 
         return eventList;
+    }
+
+    private boolean isSimulationEventOwner(ProcessInstance instance) throws Exception {
+        String actor = UserContext.getThreadLocalInstance().getUserId();
+        return actor != null && actor.equals(instance.getProperty(SIMULATION_EVENT_SCOPE,
+                DefaultProcessInstance.SIMULATIONPROCESS));
+    }
+
+    private boolean isWaitingSimulationEvent(ProcessInstance instance, Event event) throws Exception {
+        if (event.getParentActivity() != instance.getProcessDefinition() || !instance.isRunning("")) return false;
+        String attached = event.getAttachedToRef();
+        if (attached != null) {
+            return instance.isRunning(attached) && !instance.isCompleted(event.getTracingTag());
+        }
+        return event.isIntermediate() && instance.isRunning(event.getTracingTag());
     }
 
     /**
@@ -2205,6 +2237,15 @@ public class InstanceServiceImpl implements InstanceService {
             throws Exception {
         ProcessInstance instance = getProcessInstanceLocal(instanceId);
         if (instance != null) {
+            if ("event".equals(message.getEvent()) && message.getPayload() instanceof Map<?, ?> target
+                    && "true".equals(target.get("simulationEvent"))) {
+                if (isSimulationEventOwner(instance) && target.get("tracingTag") instanceof String tag
+                        && instance.getProcessDefinition().getActivity(tag) instanceof Event event
+                        && isWaitingSimulationEvent(instance, event)) {
+                    event.completeForSimulation(instance);
+                }
+                return;
+            }
             instance.getProcessDefinition().fireMessage(message.getEvent(), instance, message.getPayload());
         } else {
             throw new ResourceNotFoundException("Instance not found for ID: " + instanceId);
