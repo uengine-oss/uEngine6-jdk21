@@ -3,7 +3,6 @@ package org.uengine.five.service;
 import java.io.BufferedReader;
 import java.io.BufferedWriter;
 import java.io.ByteArrayOutputStream;
-import java.io.File;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InputStream;
@@ -14,8 +13,9 @@ import java.io.Serializable;
 import java.io.StringWriter;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
+import java.time.LocalDate;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
@@ -54,6 +54,8 @@ import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.server.ResponseStatusException;
 import org.springframework.web.servlet.HandlerMapping;
+import org.uengine.contexts.FileContext;
+import org.uengine.contexts.HtmlFormContext;
 import org.uengine.five.lifecycle.BpmLifecycleService;
 import org.uengine.five.ProcessServiceApplication;
 import org.uengine.five.dto.InstanceResource;
@@ -98,6 +100,7 @@ import org.uengine.kernel.ResultPayload;
 import org.uengine.kernel.DefaultProcessInstance;
 import org.uengine.kernel.DeployFilter;
 import org.uengine.kernel.ExecutionScopeContext;
+import org.uengine.kernel.FormActivity;
 import org.uengine.kernel.GlobalContext;
 import org.uengine.kernel.HumanActivity;
 import org.uengine.kernel.ParameterContext;
@@ -130,6 +133,7 @@ import org.uengine.util.UEngineUtil;
 import org.uengine.webservices.worklist.DefaultWorkList;
 
 import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.TextNode;
@@ -304,7 +308,11 @@ public class InstanceServiceImpl implements InstanceService {
 
         if (definition instanceof ProcessDefinition) {
             ProcessDefinition processDefinition = (ProcessDefinition) definition;
+            org.uengine.five.dto.ProcessVariableValue[] processVariableValues = command.getProcessVariableValues();
+            Serializable[] startupValues = prepareStartupValues(processDefinition, processVariableValues,
+                    simulation || command.isParseStartupInputs());
 
+            ExecutionRecords.begin(simulation);
             try {
                 // org.uengine.kernel.ProcessInstance instance =
                 // AbstractProcessInstance.create(processDefinition, command.getInstanceName(),
@@ -331,15 +339,12 @@ public class InstanceServiceImpl implements InstanceService {
                     ((JPAProcessInstance) instance).getProcessInstanceEntity().setCorrKey(corrKeyValue);
                 }
 
-                org.uengine.five.dto.ProcessVariableValue[] processVariableValues = command.getProcessVariableValues();
                 if (processVariableValues != null) {
-                    for (org.uengine.five.dto.ProcessVariableValue pv : processVariableValues) {
-                        if (pv.getName() == null)
+                    for (int i = 0; i < processVariableValues.length; i++) {
+                        String name = processVariableValues[i].getName();
+                        if (name == null)
                             continue;
-                        java.io.Serializable val = (pv.getValues() != null && pv.getValues().length > 0)
-                                ? (java.io.Serializable) pv.getValues()[0]
-                                : null;
-                        instance.set("", pv.getName(), val);
+                        instance.set("", name, startupValues[i]);
                     }
                 }
 
@@ -367,6 +372,7 @@ public class InstanceServiceImpl implements InstanceService {
                 executeWithInitiationPermission(instance, simulation);
                 if (definitionXml != null && !definitionXml.isEmpty()) {
                     TestDefinitionRegistry.put(instance.getInstanceId(), processDefinition);
+                    executionRecords(Long.valueOf(instance.getInstanceId())).saveDefinitionXml(definitionXml);
                 }
                 try {
                     return new InstanceResource(instance);
@@ -388,6 +394,66 @@ public class InstanceServiceImpl implements InstanceService {
             }
         }
         return null;
+    }
+
+    private static Serializable[] prepareStartupValues(ProcessDefinition definition,
+            org.uengine.five.dto.ProcessVariableValue[] variables, boolean parseStartupInputs) {
+        if (variables == null) return new Serializable[0];
+        Serializable[] values = new Serializable[variables.length];
+        for (int i = 0; i < variables.length; i++) {
+            org.uengine.five.dto.ProcessVariableValue variable = variables[i];
+            String name = variable.getName();
+            if (name == null) continue;
+            Serializable[] supplied = variable.getValues();
+            Serializable value = supplied != null && supplied.length > 0 ? supplied[0] : null;
+            ProcessVariable declared = parseStartupInputs && value instanceof String ? definition.getProcessVariable(name) : null;
+            values[i] = declared != null && name.equalsIgnoreCase(declared.getName())
+                    ? convertSimulationStartupValue(declared, value) : value;
+        }
+        return values;
+    }
+
+    static Serializable convertSimulationStartupValue(ProcessVariable variable, Serializable value) {
+        if (variable == null || !(value instanceof String input)) return value;
+        Class<?> type = variable.getType();
+        try {
+            if (type == Date.class) {
+                return Date.from(LocalDate.parse(input).atStartOfDay().toInstant(ZoneOffset.UTC));
+            }
+            if (type == FileContext.class) {
+                for (String part : input.split("/", -1)) {
+                    if (part.isBlank() || part.endsWith(".") || !part.equals(part.strip())
+                            || part.contains(":") || part.contains("\\") || part.chars().anyMatch(Character::isISOControl)) {
+                        throw new IllegalArgumentException("기존 파일의 상대 경로를 입력하세요.");
+                    }
+                }
+                FileContext attachment = new FileContext();
+                attachment.setPath(input);
+                return attachment;
+            }
+            if (type == FormActivity.class || type == HtmlFormContext.class) {
+                JsonNode json = plainObjectMapper.reader().with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS).readTree(input);
+                if (json == null || !json.isObject() || json.findValue("_type") != null) {
+                    throw new IllegalArgumentException("폼 필드값을 JSON 객체로 입력하세요.");
+                }
+                Map<String, Serializable> fields = new LinkedHashMap<>();
+                HtmlFormContext form = new HtmlFormContext();
+                if (variable.getDefaultValue() instanceof HtmlFormContext defaultForm) {
+                    form.setFormDefId(defaultForm.getFormDefId());
+                    form.setFilePath(defaultForm.getFilePath());
+                    fields.putAll(defaultForm.getValueMap());
+                }
+                fields.putAll(plainObjectMapper.convertValue(json, new TypeReference<Map<String, Serializable>>() {}));
+                form.setValueMap(fields);
+                return form;
+            }
+            return value;
+        } catch (Exception error) {
+            String message = type == Date.class ? "날짜를 YYYY-MM-DD 형식으로 입력하세요."
+                    : type == FileContext.class ? "기존 파일의 상대 경로를 입력하세요."
+                    : "폼 필드값을 JSON 객체로 입력하세요.";
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, variable.getName() + ": " + message, error);
+        }
     }
 
     static boolean isInitiationPermissionFailure(Throwable error) {
@@ -472,20 +538,21 @@ public class InstanceServiceImpl implements InstanceService {
         }
     }
 
-    private String findHighestNumberedFileName(String defPath) {
+    private String findHighestNumberedFileName(String defPath) throws Exception {
         if (!defPath.endsWith(".bpmn")) {
             defPath = defPath + ".bpmn";
         }
-        File dir = new File("archive/" + defPath);
-        if (!dir.exists() || !dir.isDirectory()) {
+        IContainer archive = new ContainerResource();
+        archive.setPath("/archive/" + defPath);
+        if (!resourceManager.isContainer(archive)) {
             return null;
         }
 
-        File[] files = dir.listFiles();
-        if (files == null || files.length == 0) {
+        List<IResource> files = new ArrayList<>(resourceManager.listFiles(archive));
+        if (files.isEmpty()) {
             return null;
         }
-        Arrays.sort(files, (f1, f2) -> {
+        files.sort((f1, f2) -> {
             String name1 = f1.getName().replaceFirst("\\.bpmn$", "");
             String name2 = f2.getName().replaceFirst("\\.bpmn$", "");
 
@@ -505,7 +572,7 @@ public class InstanceServiceImpl implements InstanceService {
             }
         });
 
-        return files[0].getName().replaceFirst("\\.bpmn$", "");
+        return files.get(0).getName().replaceFirst("\\.bpmn$", "");
     }
 
     private boolean isDotSeparatedNumericVersion(String str) {
@@ -551,6 +618,7 @@ public class InstanceServiceImpl implements InstanceService {
     //   롤백되어 추가 stop이 불필요.
     @RequestMapping(value = "/instance/{instanceId}", method = RequestMethod.DELETE, produces = "application/json;charset=UTF-8")
     @Transactional
+    @ProcessTransactional
     public void deleteInstance(@PathVariable("instanceId") String instanceId) throws Exception {
         Long instId;
         try {
@@ -558,24 +626,13 @@ public class InstanceServiceImpl implements InstanceService {
         } catch (NumberFormatException e) {
             return;
         }
-
-        try {
-            List<WorklistEntity> worklists = processInstanceRepository.findAllWorklistsByRootInstId(instId);
-            if (worklists != null && !worklists.isEmpty()) {
-                worklistRepository.deleteAll(worklists);
-            }
-        } catch (Exception ignored) {
-        }
-
-        if (processInstanceRepository.existsById(instId)) {
-            processInstanceRepository.deleteById(instId);
-        }
-
+        executionRecords(instId).delete();
         TestDefinitionRegistry.remove(instanceId);
     }
 
     @RequestMapping(value = "/instance/{instanceId}/delete", method = RequestMethod.POST, produces = "application/json;charset=UTF-8")
     @Transactional
+    @ProcessTransactional
     public void deleteInstancePost(@PathVariable("instanceId") String instanceId) throws Exception {
         deleteInstance(instanceId);
     }
@@ -947,6 +1004,113 @@ public class InstanceServiceImpl implements InstanceService {
         return new InstanceResource(instance);
     }
 
+    @GetMapping("/instance/{instanceId}/attributes")
+    @Transactional(readOnly = true)
+    public List<Map<String, Object>> getInstanceAttributes(@PathVariable("instanceId") Long instanceId) {
+        return instanceAttributeRows(processInstanceRepository.findById(instanceId)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Instance not found")));
+    }
+
+    @PostMapping("/instance/{instanceId}/attributes")
+    @Transactional
+    public List<Map<String, Object>> updateInstanceAttributes(@PathVariable("instanceId") Long instanceId,
+            @RequestBody Map<String, JsonNode> changes) {
+        if (changes == null) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Changes are required");
+        Map<String, java.lang.reflect.Field> fields = instanceAttributeFields();
+        Map<String, Object> converted = new LinkedHashMap<>();
+        // Convert the entire patch before touching the managed entity.
+        for (Map.Entry<String, JsonNode> entry : changes.entrySet()) {
+            java.lang.reflect.Field field = fields.get(entry.getKey());
+            if (field == null) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Unknown instance attribute: " + entry.getKey());
+            converted.put(entry.getKey(), parseInstanceAttribute(field, entry.getValue()));
+        }
+        ProcessInstanceEntity entity = processInstanceRepository.findById(instanceId)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Instance not found"));
+        org.springframework.beans.BeanWrapper bean = new org.springframework.beans.BeanWrapperImpl(entity);
+        converted.forEach(bean::setPropertyValue);
+        processInstanceRepository.save(entity);
+        return instanceAttributeRows(entity);
+    }
+
+    private Map<String, java.lang.reflect.Field> instanceAttributeFields() {
+        Map<String, java.lang.reflect.Field> fields = new LinkedHashMap<>();
+        for (java.lang.reflect.Field field : ProcessInstanceEntity.class.getDeclaredFields()) {
+            Class<?> type = field.getType();
+            java.beans.PropertyDescriptor property = org.springframework.beans.BeanUtils.getPropertyDescriptor(ProcessInstanceEntity.class, field.getName());
+            if (java.lang.reflect.Modifier.isStatic(field.getModifiers())
+                    || field.getName().equals("variablesPath")
+                    || field.isAnnotationPresent(jakarta.persistence.Id.class)
+                    || field.isAnnotationPresent(com.fasterxml.jackson.annotation.JsonIgnore.class)
+                    || field.isAnnotationPresent(jakarta.persistence.Transient.class)
+                    || !(type == String.class || type == Long.class || type == long.class || type == boolean.class
+                            || type == Boolean.class || Date.class.isAssignableFrom(type))
+                    || property == null || property.getReadMethod() == null || property.getWriteMethod() == null) continue;
+            fields.put(field.getName(), field);
+        }
+        return fields;
+    }
+
+    private int instanceAttributeLength(java.lang.reflect.Field field) {
+        jakarta.persistence.Column column = field.getAnnotation(jakarta.persistence.Column.class);
+        return column == null ? 255 : column.length();
+    }
+
+    private Object parseInstanceAttribute(java.lang.reflect.Field field, JsonNode value) {
+        Class<?> type = field.getType();
+        try {
+            if (value == null || value.isNull()) {
+                if (type.isPrimitive()) throw new IllegalArgumentException("null is not allowed");
+                return null;
+            }
+            if (type == String.class && value.isTextual()
+                    && value.textValue().codePointCount(0, value.textValue().length()) <= instanceAttributeLength(field)) return value.textValue();
+            if ((type == boolean.class || type == Boolean.class) && value.isBoolean()) return value.booleanValue();
+            if (type == Long.class || type == long.class) {
+                if (value.isIntegralNumber() && value.canConvertToLong()) return value.longValue();
+                if (value.isTextual() && value.textValue().matches("-?\\d+")) return Long.parseLong(value.textValue());
+            }
+            if (Date.class.isAssignableFrom(type)) {
+                if (value.isIntegralNumber() && value.canConvertToLong()) return instanceAttributeDate(java.time.Instant.ofEpochMilli(value.longValue()));
+                if (value.isTextual()) {
+                    String text = value.textValue();
+                    java.time.Instant instant = text.matches("\\d{4}-\\d{2}-\\d{2}")
+                            ? java.time.LocalDate.parse(text).atStartOfDay(java.time.ZoneOffset.UTC).toInstant()
+                            : java.time.Instant.parse(text);
+                    return instanceAttributeDate(instant);
+                }
+            }
+        } catch (IllegalArgumentException | java.time.DateTimeException error) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Invalid value for " + field.getName(), error);
+        }
+        throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Invalid value for " + field.getName() + " (" + type.getSimpleName() + ")");
+    }
+
+    private Date instanceAttributeDate(java.time.Instant instant) {
+        int year = instant.atOffset(java.time.ZoneOffset.UTC).getYear();
+        if (year < 1 || year > 9999) throw new IllegalArgumentException("Date year must be between 1 and 9999");
+        return Date.from(instant);
+    }
+
+    private List<Map<String, Object>> instanceAttributeRows(ProcessInstanceEntity entity) {
+        org.springframework.beans.BeanWrapper bean = new org.springframework.beans.BeanWrapperImpl(entity);
+        List<Map<String, Object>> rows = new ArrayList<>();
+        for (java.lang.reflect.Field field : instanceAttributeFields().values()) {
+            Class<?> type = field.getType();
+            Object value = bean.getPropertyValue(field.getName());
+            if (value instanceof Long) value = value.toString();
+            if (value instanceof Date) value = java.time.Instant.ofEpochMilli(((Date) value).getTime()).toString();
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("key", field.getName());
+            row.put("value", value);
+            row.put("type", type.getSimpleName());
+            row.put("nullable", !type.isPrimitive());
+            if (type == String.class) row.put("maxLength", instanceAttributeLength(field));
+            rows.add(row);
+        }
+        rows.sort(java.util.Comparator.comparing(row -> (String) row.get("key")));
+        return rows;
+    }
+
     @RequestMapping(value = "/instance/{instanceId}/variables", method = RequestMethod.GET, produces = "application/json;charset=UTF-8")
     @ProcessTransactional(readOnly = true)
     public Map getProcessVariables(@PathVariable("instanceId") String instanceId) throws Exception {
@@ -1010,8 +1174,7 @@ public class InstanceServiceImpl implements InstanceService {
     public ResponseEntity<List<WorklistEntity>> getRunningTaskId(@PathVariable("instanceId") String instanceId)
             throws Exception {
 
-        List<WorklistEntity> worklistEntity = worklistRepository
-                .findCurrentWorkItemByInstId(Long.parseLong(instanceId));
+        List<WorklistEntity> worklistEntity = findRunningWorkItems(Long.parseLong(instanceId));
 
         return ResponseEntity.ok(worklistEntity);
     }
@@ -1021,8 +1184,7 @@ public class InstanceServiceImpl implements InstanceService {
     public ResponseEntity<List<WorklistEntity>> getCompletedTaskId(@PathVariable("instanceId") String instanceId)
             throws Exception {
 
-        List<WorklistEntity> worklistEntity = worklistRepository
-                .findWorkListByInstId(Long.parseLong(instanceId));
+        List<WorklistEntity> worklistEntity = executionRecords(Long.valueOf(instanceId)).forInstance();
 
         return ResponseEntity.ok(worklistEntity);
     }
@@ -1034,8 +1196,7 @@ public class InstanceServiceImpl implements InstanceService {
     @RequestMapping(value = "/instance/{instanceId}/worklists", method = RequestMethod.GET, produces = "application/json;charset=UTF-8")
     @ProcessTransactional(readOnly = true)
     public ResponseEntity<List<WorklistEntity>> getAllTasksByInstanceId(@PathVariable("instanceId") String instanceId) {
-        Long rootInstId = Long.parseLong(instanceId);
-        List<WorklistEntity> tasks = processInstanceRepository.findAllWorklistsByRootInstId(rootInstId);
+        List<WorklistEntity> tasks = executionRecords(Long.valueOf(instanceId)).forRoot();
 
         return ResponseEntity.ok(tasks);
     }
@@ -1183,7 +1344,7 @@ public class InstanceServiceImpl implements InstanceService {
         }
 
         instance.putRoleMapping(roleName, rm);
-        assignmentStateService.synchronize(Long.valueOf(instanceId));
+        synchronizeAssignment(Long.valueOf(instanceId));
 
         return rm;
     }
@@ -1227,7 +1388,7 @@ public class InstanceServiceImpl implements InstanceService {
         instance.putRoleMapping(roleName, currentMapping);
 
         // BPM_PROCINST.curr_ep 동기화 (POST/PUT 공용 헬퍼)
-        assignmentStateService.synchronize(Long.valueOf(instanceId));
+        synchronizeAssignment(Long.valueOf(instanceId));
 
         return currentMapping;
     }
@@ -1241,6 +1402,11 @@ public class InstanceServiceImpl implements InstanceService {
 
     @GetMapping("/instance/{instanceId}")
     public ProcessInstance getProcessInstanceLocal(@PathVariable("instanceId") String instanceId) {
+        try {
+            ExecutionRecords.requireAccess(Long.valueOf(instanceId));
+        } catch (NumberFormatException ignored) {
+            // Preserve the existing instance loader's validation for nonnumeric IDs.
+        }
 
         ProcessInstance instance = ProcessTransactionContext.getThreadLocalInstance()
                 .getProcessInstanceInTransaction(instanceId);
@@ -1252,6 +1418,22 @@ public class InstanceServiceImpl implements InstanceService {
                 new Object[] { null, instanceId, null });
         return instance;
 
+    }
+
+    private ExecutionRecords.Records executionRecords(Long id) {
+        return ExecutionRecords.forId(id, processInstanceRepository, worklistRepository);
+    }
+
+    private void synchronizeAssignment(Long instanceId) {
+        ExecutionRecords.runDatabaseEffect(instanceId, () -> assignmentStateService.synchronize(instanceId));
+    }
+
+    private List<WorklistEntity> findRunningWorkItems(Long rootId) {
+        return executionRecords(rootId).running();
+    }
+
+    private java.util.Optional<WorklistEntity> findExecutionWorkItem(Long taskId, boolean lock) {
+        return executionRecords(taskId).workItem(lock);
     }
 
     final static String SERVICES_ROOT = "services";
@@ -1606,10 +1788,12 @@ public class InstanceServiceImpl implements InstanceService {
     }
 
     @RequestMapping(value = "/work-item/{taskId}", method = RequestMethod.GET, produces = "application/json;charset=UTF-8")
+    @ProcessTransactional(readOnly = true)
     public WorkItemResource getWorkItem(@PathVariable("taskId") String taskId) throws Exception {
         if (taskId == null || taskId.equals("null"))
             return null;
-        WorklistEntity worklistEntity = worklistRepository.findById(new Long(taskId)).get();
+        WorklistEntity worklistEntity = findExecutionWorkItem(Long.valueOf(taskId), false)
+                .orElseThrow(ResourceNotFoundException::new);
         if (worklistEntity == null) {
             throw new Exception("No such work item where taskId = " + taskId);
         }
@@ -1629,7 +1813,7 @@ public class InstanceServiceImpl implements InstanceService {
 
         // get the parameter values and set them to the "workItem.parameterValues" so
         // that WorkItemHandler.vue can insert the default values
-        Map parameterValues = new HashMap<String, Object>();
+        Map<String, Object> parameterValues = new HashMap<>();
         if (activity.getParameters() != null) {
             for (ParameterContext parameterContext : activity.getParameters()) {
                 if (parameterContext.getVariable() != null && parameterContext.getDirection().indexOf("in") == 0) {
@@ -1647,16 +1831,33 @@ public class InstanceServiceImpl implements InstanceService {
             }
         }
 
-        if (activity instanceof ReceiveActivity && ((ReceiveActivity) activity).getEventSynchronization() != null) {
-            Map<String, Object> mappingInValues = activity.getMappingInValues(instance);
-            if (mappingInValues.size() > 0) {
-                for (Map.Entry<String, Object> entry : mappingInValues.entrySet()) {
-                    parameterValues.put(entry.getKey(), entry.getValue());
-                }
-            }
+        boolean prefillArguments = false;
+        String tool = worklistEntity.getTool() != null ? worklistEntity.getTool() : activity.getTool();
+        if (tool != null && tool.contains("urlHandler")
+                && ("NEW".equalsIgnoreCase(worklistEntity.getStatus()) || "RUNNING".equalsIgnoreCase(worklistEntity.getStatus()))) {
+            Number rootId = worklistEntity.getRootInstId();
+            ProcessInstance root = rootId == null || rootId.toString().equals(instanceId)
+                    ? instance : getProcessInstanceLocal(rootId.toString());
+            prefillArguments = root != null && isSimulationEventOwner(root);
         }
 
-        workItem.setParameterValues(toJsonFriendlyMap((Map<String, Object>) parameterValues));
+        if (activity instanceof ReceiveActivity && ((ReceiveActivity) activity).getEventSynchronization() != null) {
+            Map<String, Object> mappingInValues = activity.getMappingInValues(instance);
+            for (Map.Entry<String, Object> entry : mappingInValues.entrySet()) {
+                String key = entry.getKey();
+                Object value = entry.getValue();
+                if (prefillArguments && parameterValues.get(key) != null
+                        && (value == null || value instanceof List<?> list && list.isEmpty() && !hasSimulationInputMapping(activity, key))) {
+                    continue;
+                }
+                parameterValues.put(key, value);
+            }
+        }
+        if (prefillArguments) {
+            prefillSimulationArguments(activity, instance, parameterValues);
+        }
+
+        workItem.setParameterValues(toJsonFriendlyMap(parameterValues));
 
         if (activity.getStatus(instance).equals(Activity.STATUS_COMPLETED)
                 && instance instanceof JPAProcessInstance) {
@@ -1667,6 +1868,70 @@ public class InstanceServiceImpl implements InstanceService {
         }
 
         return workItem;
+    }
+
+    static void prefillSimulationArguments(HumanActivity activity, ProcessInstance instance,
+            Map<String, Object> parameterValues) throws Exception {
+        var sync = activity.getEventSynchronization();
+        if (sync == null || sync.getAttributes() == null || sync.getMappingContext() == null) return;
+        ParameterContext[] mappings = sync.getMappingContext().getMappingElements();
+        if (mappings == null) return;
+
+        ProcessDefinition definition = instance.getProcessDefinition();
+        for (var attribute : sync.getAttributes()) {
+            if (attribute == null || attribute.getName() == null || attribute.getName().isBlank()) continue;
+            String name = attribute.getName();
+            Object existing = parameterValues.get(name);
+            if (existing != null && (!(existing instanceof List<?> list) || !list.isEmpty()
+                    || hasSimulationInputMapping(activity, name))) continue;
+
+            String source = "[Arguments]." + name;
+            ParameterContext match = null;
+            for (ParameterContext mapping : mappings) {
+                if (mapping == null || mapping.getVariable() == null || !source.equals(mapping.getVariable().getName())) continue;
+                if (match != null || mapping.getTransformerMapping() != null || mapping.getArgument() == null) {
+                    match = null;
+                    break;
+                }
+                match = mapping;
+            }
+            if (match == null) continue;
+
+            String target = match.getArgument().getText();
+            if (target == null || target.isBlank() || target.startsWith("[")) continue;
+            String[] path = target.split("\\.", 2);
+            String root = path[0];
+            ProcessVariable variable = definition.getProcessVariable(root);
+            if (variable == null || !root.equals(variable.getName())) continue;
+            Object value = instance.getBeanProperty(root);
+            if (path.length > 1) {
+                if (!(value instanceof HtmlFormContext form)) continue;
+                value = form.getValueMap().get(path[1]);
+                if (value == null && !form.getValueMap().containsKey(path[1])) {
+                    value = form.getValueMap();
+                    for (String field : path[1].split("\\.", -1)) {
+                        value = value instanceof Map<?, ?> fields ? fields.get(field) : null;
+                    }
+                }
+            }
+            if (value instanceof org.uengine.kernel.ProcessVariableValue multiple) {
+                value = new ArrayList<>(multiple.getValues() instanceof List<?> values ? values : List.of());
+            }
+            if (value != null) parameterValues.put(name, value);
+        }
+    }
+
+    private static boolean hasSimulationInputMapping(HumanActivity activity, String name) {
+        var sync = activity.getEventSynchronization();
+        if (sync.getMappingContext() == null || sync.getMappingContext().getMappingElements() == null) return false;
+        for (ParameterContext mapping : sync.getMappingContext().getMappingElements()) {
+            if (mapping == null || mapping.getArgument() == null) continue;
+            String target = mapping.getArgument().getText();
+            String source = mapping.getVariable() == null ? null : mapping.getVariable().getName();
+            if (target != null && (source == null || !source.startsWith("[Arguments]."))
+                    && name.equals(target.substring(target.indexOf('.') + 1))) return true;
+        }
+        return false;
     }
 
     private Map<String, Object> getPayloadValues(JPAProcessInstance instance, Activity activity) throws Exception {
@@ -1697,7 +1962,8 @@ public class InstanceServiceImpl implements InstanceService {
     public void putWorkItem(@PathVariable("taskId") String taskId, @RequestBody WorkItemResource workItem)
             throws Exception {
 
-        WorklistEntity worklistEntity = worklistRepository.findById(new Long(taskId)).get();
+        WorklistEntity worklistEntity = findExecutionWorkItem(Long.valueOf(taskId), false)
+                .orElseThrow(ResourceNotFoundException::new);
         // WorkItemAccess.requireVisible(worklistEntity, currentActorEndpoint());
 
         String instanceId = worklistEntity.getInstId().toString();
@@ -1951,7 +2217,7 @@ public class InstanceServiceImpl implements InstanceService {
     @Transactional(rollbackFor = { Exception.class })
     void completeWorkItemInternal(String taskId, WorkItemResource workItem, String isSimulate) throws Exception {
         System.out.println("[InstanceServiceImpl] completeWorkItemInternal: starting for taskId=" + taskId);
-        WorklistEntity worklistEntity = worklistRepository.findByIdForUpdate(Long.valueOf(taskId))
+        WorklistEntity worklistEntity = findExecutionWorkItem(Long.valueOf(taskId), true)
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND,
                         "No such work item where taskId = " + taskId));
         String actorEndpoint = currentActorEndpoint();
@@ -1973,14 +2239,13 @@ public class InstanceServiceImpl implements InstanceService {
             throw new UEngineException("Illegal completion for workitem [" + humanActivity + ":"
                     + humanActivity.getStatus(instance) + "]: Already closed or illegal status.");
         }
-        // ObjectMapper objectMapper = new ObjectMapper();
-        // String workItemJson = objectMapper.writeValueAsString(workItem);
-        writeToFile(instance.getProcessDefinition().getId() + "/" + humanActivity.getTracingTag() + ".json",
-                workItem);
-
-        if ("true".equals(isSimulate)) {
-            writeToFileRecord(instance.getProcessDefinition().getId() + "/record/" + instance.getInstanceId() + ".json",
-                    humanActivity.getTracingTag(), humanActivity.getName(), workItem);
+        if (!ProcessTransactionContext.isFileSimulationId(worklistEntity.getInstId())) {
+            String definitionId = instance.getProcessDefinition().getId();
+            writeToFile(definitionId + "/" + humanActivity.getTracingTag() + ".json", workItem);
+            if ("true".equals(isSimulate)) {
+                writeToFileRecord(definitionId + "/record/" + instance.getInstanceId() + ".json",
+                        humanActivity.getTracingTag(), humanActivity.getName(), workItem);
+            }
         }
 
         // map the argument list to variables change list
@@ -2028,7 +2293,7 @@ public class InstanceServiceImpl implements InstanceService {
             completeWorkItemInternal(taskId, workItem, isSimulate != null ? isSimulate : "false");
             return null;
         }
-        WorklistEntity we = worklistRepository.findById(Long.valueOf(taskId)).orElse(null);
+        WorklistEntity we = findExecutionWorkItem(Long.valueOf(taskId), false).orElse(null);
         if (we == null)
             return null;
         String instanceId = we.getInstId().toString();
@@ -2148,7 +2413,7 @@ public class InstanceServiceImpl implements InstanceService {
             throw new IllegalArgumentException("Invalid instanceId format: " + instanceId, e);
         }
 
-        List<WorklistEntity> worklistEntities = worklistRepository.findCurrentWorkItemByInstId(rootInstId);
+        List<WorklistEntity> worklistEntities = findRunningWorkItems(rootInstId);
         if (worklistEntities == null || worklistEntities.isEmpty()) {
             throw new IllegalArgumentException("No current work items found for instanceId: " + instanceId);
         }

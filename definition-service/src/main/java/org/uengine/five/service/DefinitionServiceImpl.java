@@ -7,10 +7,11 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.Serializable;
+import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.List;
+import java.util.regex.Pattern;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 import java.util.zip.ZipOutputStream;
@@ -51,6 +52,7 @@ import org.uengine.modeling.resource.ContainerResource;
 import org.uengine.modeling.resource.DefaultResource;
 import org.uengine.modeling.resource.IContainer;
 import org.uengine.modeling.resource.IResource;
+import org.uengine.modeling.resource.LocalFileStorage;
 import org.uengine.modeling.resource.ResourceManager;
 import org.uengine.modeling.resource.Serializer;
 import org.uengine.modeling.resource.Version;
@@ -155,14 +157,28 @@ public class DefinitionServiceImpl implements DefinitionService, DefinitionXMLSe
             definition.setVersion(definition.name.replace(".bpmn", ""));
             definitions.add(definition);
         }
-        definitions.sort(Comparator.comparing(def -> {
-            String version = def.getVersion();
-            try {
-                return Float.parseFloat(version);
-            } catch (NumberFormatException e) {
-                return 0.0f;
+        Pattern numericVersion = Pattern.compile("\\d+(?:\\.\\d+)*");
+        definitions.sort((left, right) -> {
+            String leftVersion = left.getVersion();
+            String rightVersion = right.getVersion();
+            boolean leftNumeric = leftVersion != null && numericVersion.matcher(leftVersion).matches();
+            boolean rightNumeric = rightVersion != null && numericVersion.matcher(rightVersion).matches();
+            if (!leftNumeric || !rightNumeric) {
+                return Boolean.compare(leftNumeric, rightNumeric);
             }
-        }));
+
+            String[] leftParts = leftVersion.split("\\.");
+            String[] rightParts = rightVersion.split("\\.");
+            for (int i = 0; i < Math.max(leftParts.length, rightParts.length); i++) {
+                BigInteger leftPart = i < leftParts.length ? new BigInteger(leftParts[i]) : BigInteger.ZERO;
+                BigInteger rightPart = i < rightParts.length ? new BigInteger(rightParts[i]) : BigInteger.ZERO;
+                int comparison = leftPart.compareTo(rightPart);
+                if (comparison != 0) {
+                    return comparison;
+                }
+            }
+            return 0;
+        });
 
         return CollectionModel.of(definitions);
     }
@@ -887,6 +903,7 @@ public class DefinitionServiceImpl implements DefinitionService, DefinitionXMLSe
 
     private void zipDirectory(File folder, String parentFolder, ZipOutputStream zipOutputStream) throws IOException {
         for (File file : folder.listFiles()) {
+            requireReleaseFileAvailable(file);
             if (file.isDirectory()) {
                 zipDirectory(file, parentFolder + "/" + file.getName(), zipOutputStream);
                 continue;
@@ -909,6 +926,7 @@ public class DefinitionServiceImpl implements DefinitionService, DefinitionXMLSe
                 String fileName = zipEntry.getName();
                 String filePath = fileName;
                 File newFile = new File(filePath);
+                requireReleaseFileAvailable(newFile);
 
                 System.out.println("Processing file: " + newFile.getAbsolutePath());
 
@@ -941,6 +959,16 @@ public class DefinitionServiceImpl implements DefinitionService, DefinitionXMLSe
         }
     }
 
+    private void requireReleaseFileAvailable(File file) throws IOException {
+        if (resourceManager.getStorage() instanceof LocalFileStorage storage) {
+            try {
+                storage.requireAvailable(file, false);
+            } catch (SecurityException error) {
+                throw new IOException("Release file uses a reserved storage path", error);
+            }
+        }
+    }
+
     private void addArchive(String fileName, String releaseName, String filePath) throws IOException {
         if (fileName.lastIndexOf('.') == -1)
             return;
@@ -949,12 +977,14 @@ public class DefinitionServiceImpl implements DefinitionService, DefinitionXMLSe
         if (".bpmn".equals(extension) || ".form".equals(extension)) {
             String folderName = fileName.replace(RESOURCE_ROOT + "/", "");
             File folder = new File(uploadPath, folderName);
+            requireReleaseFileAvailable(folder);
 
             if (!folder.exists() && !folder.mkdirs()) {
                 throw new IOException("폴더 생성 실패: " + folder.getAbsolutePath());
             }
             File sourceFile = new File(filePath);
             File targetReleaseFile = new File(uploadPath + folderName, releaseName + extension);
+            requireReleaseFileAvailable(targetReleaseFile);
             byte[] buffer = new byte[1024];
             try (FileInputStream fis = new FileInputStream(sourceFile);
                     FileOutputStream fos = new FileOutputStream(targetReleaseFile)) {
