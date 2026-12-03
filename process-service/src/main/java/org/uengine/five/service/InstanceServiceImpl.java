@@ -746,7 +746,7 @@ public class InstanceServiceImpl implements InstanceService {
      *
      * @param instanceId  프로세스 인스턴스 ID
      * @param tracingTag  목표 액티비티의 tracingTag (예: Activity_xxx)
-     * @param body        (선택) payloadMapping(액티비티별 완료 시 넣을 값), maxAttempts(기본 30)
+     * @param body        (선택) payloadMapping(액티비티별 완료 시 넣을 값), maxAttempts(일반 30, 파일 시뮬레이션 128 기본)
      * @return 목표 태스크가 Running 상태일 때만 InstanceResource 반환
      */
     @RequestMapping(value = "/instance/{instanceId}/advance-to-activity/{tracingTag}", method = RequestMethod.POST, consumes = "application/json;charset=UTF-8", produces = "application/json;charset=UTF-8")
@@ -767,6 +767,25 @@ public class InstanceServiceImpl implements InstanceService {
         Map<String, Object> payloadMapping = (body != null && body.get("payloadMapping") instanceof Map)
                 ? (Map<String, Object>) body.get("payloadMapping")
                 : new HashMap<>();
+        if (instance instanceof org.uengine.five.overriding.FileSimulationProcessInstance) {
+            if (instance.getProcessDefinition().getActivity(tracingTag) == null) {
+                throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "목표 업무를 찾을 수 없습니다: " + tracingTag);
+            }
+            var mover = new SimulationTargetAdvance(instance, tracingTag, new SimulationTargetAdvance.Operations() {
+                @Override
+                public ProcessInstance open(String id) throws Exception {
+                    return getProcessInstanceLocal(id);
+                }
+
+                @Override
+                public Map<String, Object> payload(String activityId) {
+                    return getPayloadForActivity(payloadMapping, activityId);
+                }
+            });
+            mover.advance(SimulationTargetAdvance.attempts(body == null ? null : body.get("maxAttempts")));
+            return new InstanceResource(instance);
+        }
+
         int maxAttempts = (body != null && body.get("maxAttempts") != null)
                 ? ((Number) body.get("maxAttempts")).intValue()
                 : 30;
