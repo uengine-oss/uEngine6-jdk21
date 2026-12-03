@@ -29,6 +29,13 @@ public class IAMCompanyRoleMapping extends RoleMapping {
         Map<String, Object> user = iamService.getUserById(endpoint);
         if (user == null) return endpoint;
 
+        if (!UEngineUtil.isNotEmpty(getGroupName())) {
+            String groupName = asString(user.get("groupName"));
+            if (UEngineUtil.isNotEmpty(groupName) && !"null".equalsIgnoreCase(groupName)) {
+                setGroupName(groupName);
+            }
+        }
+
         return asString(user.get("username"));
     }
 }

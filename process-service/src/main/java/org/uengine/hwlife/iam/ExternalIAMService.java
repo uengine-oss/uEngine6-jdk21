@@ -63,6 +63,9 @@ public class ExternalIAMService implements IAMService {
         String username = hasText(user.getHndrNm()) ? user.getHndrNm().trim() : user.getHndrEmnb().trim();
         Map<String, Object> map = new HashMap<>();
         map.put("username", username);
+        // 소속 기관은 실무상 1건. ArrayList 응답이므로 첫 기관코드를 groupName으로 노출.
+        String groupName = firstOrgCode(user);
+        map.put("groupName", groupName);
         return map;
     }
 
@@ -104,9 +107,32 @@ public class ExternalIAMService implements IAMService {
         return authorities;
     }
 
+    /**
+     * 사번의 소속 기관 코드({@code bpmOrgnList.fncgWndwOrgnCode}) 목록.
+     * trim·빈값·{@code "null"} 제거. 조회 실패 시 빈 목록.
+     */
     @Override
     public List<String> getUserGroups(String userId) throws Exception {
-        return new ArrayList<>();
+        UserSearchResponse user;
+        try {
+            user = getUser(userId);
+        } catch (Exception e) {
+            return List.of();
+        }
+        if (user == null || user.getBpmOrgnList() == null || user.getBpmOrgnList().isEmpty()) {
+            return List.of();
+        }
+        List<String> groups = new ArrayList<>();
+        for (FncgOrgInfo org : user.getBpmOrgnList()) {
+            if (org == null) {
+                continue;
+            }
+            String orgCode = trimToNull(org.getFncgWndwOrgnCode());
+            if (orgCode != null && !"null".equalsIgnoreCase(orgCode)) {
+                groups.add(orgCode);
+            }
+        }
+        return groups;
     }
 
     @Override
@@ -201,19 +227,13 @@ public class ExternalIAMService implements IAMService {
         response.setHndrEmnb(employeeNo);
         response.setHndrNm("사용자");
 
-        // 사용자 기관 정보 
+        // 사용자 소속 기관 (실무상 1건; 응답 타입은 List)
         List<FncgOrgInfo> orgs = new ArrayList<>();
         FncgOrgInfo org = new FncgOrgInfo();
         org.setFncgWndwOrgnCode("00320");
         org.setFncgWndwOrgnAbrvNm("융자관리팀");
         org.setFncgWndwOrgnNm("융자관리팀");
         orgs.add(org);
-
-        FncgOrgInfo org2 = new FncgOrgInfo();
-        org2.setFncgWndwOrgnCode("00025");
-        org2.setFncgWndwOrgnAbrvNm("IT운영팀");
-        org2.setFncgWndwOrgnNm("IT운영팀");
-        orgs.add(org2);
         response.setBpmOrgnList(orgs);
 
         // 사용자 권한 정보
@@ -252,6 +272,22 @@ public class ExternalIAMService implements IAMService {
 
     private Map<String, Object> toUserMap(UserContext user) {
         return Map.of("userId", user.getUserId());
+    }
+
+    private static String firstOrgCode(UserSearchResponse user) {
+        if (user == null || user.getBpmOrgnList() == null) {
+            return null;
+        }
+        for (FncgOrgInfo org : user.getBpmOrgnList()) {
+            if (org == null) {
+                continue;
+            }
+            String orgCode = trimToNull(org.getFncgWndwOrgnCode());
+            if (orgCode != null && !"null".equalsIgnoreCase(orgCode)) {
+                return orgCode;
+            }
+        }
+        return null;
     }
 
     private static String trimToNull(String value) {

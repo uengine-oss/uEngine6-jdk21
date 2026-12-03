@@ -365,6 +365,7 @@ public class WorkSearchServiceImpl implements WorkSearchService {
     item.setApvlYn(toYn(worklist.getApvlYn()));
     item.setImgeScanYn(toYn(worklist.getImgeScanYn()));
     item.setBswrCntn(rootInstance == null ? null : rootInstance.getInfo());
+    item.setFncgBpmPcesId(worklist.getDefId());
     
     return item;
   }

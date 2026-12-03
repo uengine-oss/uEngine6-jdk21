@@ -24,9 +24,14 @@ public class DefaultCompanyRoleMapping extends RoleMapping{
 			Map<String, Object> user = getUserByIdViaIamServiceFactory(endpoint);
 			if (user == null) return endpoint;
 
-			String username = asString(user.get("username"));
+			if (!UEngineUtil.isNotEmpty(getGroupName())) {
+				String groupName = asString(user.get("groupName"));
+				if (UEngineUtil.isNotEmpty(groupName) && !"null".equalsIgnoreCase(groupName)) {
+					setGroupName(groupName);
+				}
+			}
 
-			return username;
+			return asString(user.get("username"));
 		} catch (Exception ignore) {
 			return endpoint;
 		}

@@ -23,17 +23,16 @@ public abstract class RoleMapping implements java.io.Serializable, Cloneable, Co
 	public static Class USE_CLASS = null;
 
 	/**
-	 * endpoint -> resourceName(resName) Flyweight 캐시 (LRU).
-	 * WorkList 저장 시점에 fill()이 여러번 호출돼도 IAM 호출이 중복되지 않도록 합니다.
+	 * endpoint -> [resourceName, groupName] Flyweight 캐시 (LRU).
 	 */
-	private static final int RES_NAME_CACHE_MAX_SIZE =
+	private static final int FILL_CACHE_MAX_SIZE =
 			Integer.parseInt(GlobalContext.getPropertyString("rolemapping.flyweight.maxSize", "10000"));
 
-	private static final Map<String, String> RES_NAME_CACHE =
-			Collections.synchronizedMap(new LinkedHashMap<String, String>(128, 0.75f, true) {
+	private static final Map<String, String[]> FILL_CACHE =
+			Collections.synchronizedMap(new LinkedHashMap<String, String[]>(128, 0.75f, true) {
 				@Override
-				protected boolean removeEldestEntry(Map.Entry<String, String> eldest) {
-					return size() > RES_NAME_CACHE_MAX_SIZE;
+				protected boolean removeEldestEntry(Map.Entry<String, String[]> eldest) {
+					return size() > FILL_CACHE_MAX_SIZE;
 				}
 			});
 	
@@ -549,27 +548,34 @@ public abstract class RoleMapping implements java.io.Serializable, Cloneable, Co
 			return;
 		}
 
-		// 이미 resourceName이 세팅되어 있으면(=resName) doFill 불필요
-		String current = getResourceName();
-		if (UEngineUtil.isNotEmpty(current) && !current.equals(endpoint)) {
+		boolean needResName = !UEngineUtil.isNotEmpty(getResourceName()) || getResourceName().equals(endpoint);
+		boolean needGroupName = !UEngineUtil.isNotEmpty(getGroupName()) || "null".equalsIgnoreCase(getGroupName());
+
+		String[] cached = FILL_CACHE.get(endpoint);
+		if (cached != null) {
+			if (needResName && UEngineUtil.isNotEmpty(cached[0])) {
+				setResourceName(cached[0]);
+				needResName = false;
+			}
+			if (needGroupName && UEngineUtil.isNotEmpty(cached[1]) && !"null".equalsIgnoreCase(cached[1])) {
+				setGroupName(cached[1]);
+				needGroupName = false;
+			}
+		}
+
+		if (!needResName && !needGroupName) {
 			isFilled = true;
 			return;
 		}
 
-		String cached = RES_NAME_CACHE.get(endpoint);
-		if (UEngineUtil.isNotEmpty(cached)) {
-			setResourceName(cached);
-			isFilled = true;
-			return;
+		String resName = doFill(); // groupName side-effect 가능
+		if (needResName) {
+			if (!UEngineUtil.isNotEmpty(resName)) {
+				resName = endpoint;
+			}
+			setResourceName(resName);
 		}
-
-		String resName = doFill();
-		if (!UEngineUtil.isNotEmpty(resName)) {
-			resName = endpoint;
-		}
-
-		RES_NAME_CACHE.put(endpoint, resName);
-		setResourceName(resName);
+		FILL_CACHE.put(endpoint, new String[]{ getResourceName(), getGroupName() });
 		isFilled = true;
 	}
 
@@ -577,6 +583,7 @@ public abstract class RoleMapping implements java.io.Serializable, Cloneable, Co
 	 * 구현체가 실제 사용자 정보(이름) 조회를 수행하는 지점.
 	 * - 외부에서 호출되지 않도록 protected
 	 * - 반환값은 WorklistEntity.resName에 저장될 resourceName
+	 * - groupName이 비어 있으면 구현체가 소속 기관코드를 보정할 수 있음
 	 */
 	protected abstract String doFill() throws Exception;
 

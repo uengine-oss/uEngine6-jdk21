@@ -173,21 +173,26 @@ public class JPAWorkList implements WorkList {
             wl.setDefName(""+parameterMap.get(KeyedParameter.PROCESSDEFINITIONNAME));
             wl.setRoleName(""+parameterMap.get("roleName"));
             wl.setRefRoleName(""+parameterMap.get("referenceRoleName"));
-            // Diagram-aligned: fill() is triggered at WorkList save time.
-            // If resourceName is missing, call RoleMapping.fill() so that IAMService can populate it (Flyweight + isFilled prevents duplication).
+            // fill(): IAM으로 resourceName(사용자명) + groupName(기관코드) 보정. 캐시로 중복 호출 방지.
+            // groupName ↔ worklist.groupCd 는 동일 값(필드명만 다름).
             Object resNameObj = parameterMap.get("resourceName");
             String resName = resNameObj != null ? String.valueOf(resNameObj) : null;
-            if (!UEngineUtil.isNotEmpty(resName) || resName.equals(endpoint)) {
+            Object groupNameObj = parameterMap.get("groupName");
+            String groupName = meaningful(groupNameObj != null ? String.valueOf(groupNameObj) : null);
+            if (groupName == null && roleMapping != null) {
+                groupName = meaningful(roleMapping.getGroupName());
+            }
+
+            if (UEngineUtil.isNotEmpty(endpoint)) {
                 try {
                     RoleMapping rm = roleMapping != null ? roleMapping : RoleMapping.create();
                     if (rm != null) {
-                        if (!UEngineUtil.isNotEmpty(rm.getEndpoint()) && UEngineUtil.isNotEmpty(endpoint)) rm.setEndpoint(endpoint);
+                        if (!UEngineUtil.isNotEmpty(rm.getEndpoint())) rm.setEndpoint(endpoint);
 
                         Object scope = parameterMap.get("scope");
                         if (scope != null && !UEngineUtil.isNotEmpty(rm.getScope())) rm.setScope(String.valueOf(scope));
 
-                        Object groupName = parameterMap.get("groupName");
-                        if (groupName != null && !UEngineUtil.isNotEmpty(rm.getGroupName())) rm.setGroupName(String.valueOf(groupName));
+                        if (groupName != null && !UEngineUtil.isNotEmpty(rm.getGroupName())) rm.setGroupName(groupName);
 
                         Object assignType = parameterMap.get("assignType");
                         if (assignType != null && rm.getAssignType() == 0) {
@@ -198,7 +203,12 @@ public class JPAWorkList implements WorkList {
                         }
 
                         rm.fill();
-                        resName = rm.getResourceName();
+                        if (!UEngineUtil.isNotEmpty(resName) || resName.equals(endpoint)) {
+                            resName = rm.getResourceName();
+                        }
+                        if (groupName == null) {
+                            groupName = meaningful(rm.getGroupName());
+                        }
                     }
                 } catch (Exception ignore) {
                 }
@@ -208,8 +218,7 @@ public class JPAWorkList implements WorkList {
             Object scopeObj = parameterMap.get("scope");
             String scope = scopeObj == null ? null : String.valueOf(scopeObj);
             wl.setScope(scope);
-            Object groupNameObj = parameterMap.get("groupName");
-            wl.setGroupCd(groupNameObj != null ? String.valueOf(groupNameObj) : null);
+            wl.setGroupCd(groupName);
             wl.setAssignType(Integer.parseInt("" + parameterMap.get("assignType")));
 
             if(parameterMap.containsKey("actType")){
@@ -466,5 +475,12 @@ public class JPAWorkList implements WorkList {
         return parameterMap;
     }
 
+
+    private static String meaningful(String value) {
+        if (!UEngineUtil.isNotEmpty(value) || "null".equalsIgnoreCase(value)) {
+            return null;
+        }
+        return value.trim();
+    }
 
 }
