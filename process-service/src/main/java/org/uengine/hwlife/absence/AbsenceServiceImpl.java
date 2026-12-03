@@ -2,6 +2,9 @@ package org.uengine.hwlife.absence;
 
 
 import org.uengine.kernel.RoleMapping;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneId;
 import java.util.Date;
 import java.util.List;
 
@@ -60,6 +63,7 @@ public class AbsenceServiceImpl implements AbsenceService {
      *   <li>{@code LBM030009} — 이미 해제된 부재</li>
      *   <li>{@code LBM030010} — 본인 부재 건이 아님</li>
      *   <li>{@code LBM030011} — 상호 부재 설정 불가</li>
+     *   <li>{@code LBM030012} — 시작일이 과거임 (시작일은 오늘 이후만 가능)</li>
      * </ul>
      */
     @Override
@@ -90,6 +94,9 @@ public class AbsenceServiceImpl implements AbsenceService {
         Date abscStarDttm = request.getAbscStarDttm() != null ? request.getAbscStarDttm() : new Date();
         if (userId.equals(agentUserId)) {
             return result("LBM030004");
+        }
+        if (isBeforeToday(abscStarDttm)) {
+            return result("LBM030012");
         }
         if (request.getAbscEndDttm() != null && request.getAbscEndDttm().before(abscStarDttm)) {
             return result("LBM030005");
@@ -210,6 +217,13 @@ public class AbsenceServiceImpl implements AbsenceService {
         mapping.setGroupName(agent.getAgntFncgOrgnCode());
         mapping.setResourceName(identity.getResourceName());
         return true;
+    }
+
+    /** 시작일시의 날짜(서버 기준 시간대)가 오늘보다 이전(과거)인지 확인한다. */
+    private boolean isBeforeToday(Date dttm) {
+        ZoneId zone = ZoneId.systemDefault();
+        LocalDate startDate = Instant.ofEpochMilli(dttm.getTime()).atZone(zone).toLocalDate();
+        return startDate.isBefore(LocalDate.now(zone));
     }
 
     private AbsenceResponse result(String prcsRsltCntn) {
