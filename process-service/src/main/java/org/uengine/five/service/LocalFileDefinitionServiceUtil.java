@@ -34,6 +34,10 @@ public class LocalFileDefinitionServiceUtil implements DefinitionServiceUtil {
             String xml = (String) returned;
 
             processDefinition = bpmnXMLParser.parse(xml);
+            if (version != null && !version.equals("dev")) {
+                // Keep the persisted version aligned with the archive file used for reloads.
+                processDefinition.setVersion(version);
+            }
 
             tc.setSharedContext("def:" + defPath + "@" + version, processDefinition);
         }
