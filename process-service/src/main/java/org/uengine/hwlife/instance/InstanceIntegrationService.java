@@ -15,6 +15,7 @@ import org.uengine.hwlife.instance.dto.*;
  *   <li>담당자 관리: 선점, 위임, 재배정</li>
  *   <li>흐름 관리: SKIP, 반송, 점프</li>
  *   <li>동기화: 업무 상태 동기화</li>
+ *   <li>변수: 대출 인스턴스 변수 변경</li>
  * </ul>
  */
 @RequestMapping("/instance")
@@ -102,4 +103,20 @@ public interface InstanceIntegrationService {
    */
   @RequestMapping(value = "/sync", method = RequestMethod.POST, produces = "application/json;charset=UTF-8")
   InstanceSyncResponse syncInstances(@RequestBody InstanceSyncRequest request) throws Exception;
+
+  /**
+   * 인스턴스 변수 변경 — 대출프로세스관리번호·대출총합계금액·대출희망일자.
+   *
+   * <p>세 값은 진행 중 루트 인스턴스 변수로 반영한다.
+   * 대출희망일자는 {@code bpm_procinst.loan_hope_date} 에도 반영한다.
+   * 대상은 {@code loanPcesMgmtNo} = {@code corr_key} 이고 status 가 Running 인 루트 인스턴스.
+   * ESB header {@code belnOrgnCode} 가 인스턴스 {@code currGroupCd} 와 같을 때만 반영한다.</p>
+   *
+   * <p>결과코드는 {@code prcsRsltCntn}. 성공 {@code LBM000000}.
+   * 코드 목록은 {@link InstanceIntegrationServiceImpl#changeVariables} 주석 참고.</p>
+   *
+   * <pre>POST /instance/variables</pre>
+   */
+  @RequestMapping(value = "/variables", method = RequestMethod.POST, produces = "application/json;charset=UTF-8")
+  VariableChangeResponse changeVariables(@RequestBody VariableChangeRequest request) throws Exception;
 }

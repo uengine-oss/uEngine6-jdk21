@@ -20,9 +20,11 @@ import org.uengine.contexts.UserContext;
 import org.uengine.five.dto.*;
 import org.uengine.five.entity.ProcessInstanceEntity;
 import org.uengine.five.entity.WorklistEntity;
+import org.uengine.five.framework.ProcessTransactional;
 import org.uengine.five.lifecycle.BpmAssignmentNotifyService;
 import org.uengine.five.lifecycle.BpmLifecycleEventResponse;
 import org.uengine.five.overriding.JPAProcessInstance;
+import org.uengine.five.repository.ProcessInstanceRepository;
 import org.uengine.five.repository.WorklistRepository;
 import org.uengine.five.service.InstanceServiceImpl;
 import org.uengine.five.service.RootInstanceResolver;
@@ -54,6 +56,7 @@ public class InstanceIntegrationServiceImpl implements InstanceIntegrationServic
   private static final Logger log = LoggerFactory.getLogger(InstanceIntegrationServiceImpl.class);
 
   private final InstanceServiceImpl instanceService;
+  private final ProcessInstanceRepository processInstanceRepository;
   private final WorklistRepository worklistRepository;
   @SuppressWarnings("unused") // isReassignAuthorized ESB 연동 시 사용
   private final EsbClient esbClient;
@@ -63,12 +66,14 @@ public class InstanceIntegrationServiceImpl implements InstanceIntegrationServic
 
   public InstanceIntegrationServiceImpl(
       InstanceServiceImpl instanceService,
+      ProcessInstanceRepository processInstanceRepository,
       WorklistRepository worklistRepository,
       EsbClient esbClient,
       BulkAssignItemService bulkAssignItemService,
       BpmAssignmentNotifyService bpmAssignmentNotifyService,
       RootInstanceResolver rootInstanceResolver) {
     this.instanceService = instanceService;
+    this.processInstanceRepository = processInstanceRepository;
     this.worklistRepository = worklistRepository;
     this.esbClient = esbClient;
     this.bulkAssignItemService = bulkAssignItemService;
@@ -1121,6 +1126,48 @@ public class InstanceIntegrationServiceImpl implements InstanceIntegrationServic
     if (notifyResponse != null) {
       response.setPrcsYn(notifyResponse.getPrcsYn());
     }
+    return response;
+  }
+
+  /**
+   * 결과코드({@code prcsRsltCntn}):
+   * <ul>
+   *   <li>{@code LBM000000} — 반영 성공</li>
+   *   <li>{@code LBM999999} — 요청·조회·반영 실패</li>
+   * </ul>
+   */
+  @Override
+  @ProcessTransactional
+  public VariableChangeResponse changeVariables(@RequestBody VariableChangeRequest request) throws Exception {
+    VariableChangeResponse response = new VariableChangeResponse();
+    if (request == null) {
+      response.setPrcsRsltCntn(EsbCodes.MSGE_CODE_SYSTEM_FAILED);
+      return response;
+    }
+    String loanPcesMgmtNo = trimToNull(request.getLoanPcesMgmtNo());
+    if (loanPcesMgmtNo == null) {
+      response.setPrcsRsltCntn(EsbCodes.MSGE_CODE_SYSTEM_FAILED);
+      return response;
+    }
+    List<ProcessInstanceEntity> roots = processInstanceRepository.findRunningRootByCorrKey(loanPcesMgmtNo);
+    if (roots == null || roots.isEmpty() || roots.get(0) == null || roots.get(0).getInstId() == null) {
+      response.setPrcsRsltCntn(EsbCodes.MSGE_CODE_SYSTEM_FAILED);
+      return response;
+    }
+    ProcessInstance processInstance = instanceService.getProcessInstanceLocal(String.valueOf(roots.get(0).getInstId()));
+    if (!(processInstance instanceof JPAProcessInstance jpaInstance)) {
+      response.setPrcsRsltCntn(EsbCodes.MSGE_CODE_SYSTEM_FAILED);
+      return response;
+    }
+
+    if (request.getLoanSumAmt() != null) {
+      jpaInstance.set("", "loanSumAmt", request.getLoanSumAmt());
+    }
+    if (request.getLoanHopeDate() != null) {
+      jpaInstance.set("", "loanHopeDate", request.getLoanHopeDate());
+      jpaInstance.getProcessInstanceEntity().setLoanHopeDate(request.getLoanHopeDate());
+    }
+    response.setPrcsRsltCntn(EsbCodes.MSGE_CODE_SUCCESS);
     return response;
   }
 

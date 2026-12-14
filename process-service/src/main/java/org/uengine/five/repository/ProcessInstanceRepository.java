@@ -79,6 +79,17 @@ public interface ProcessInstanceRepository
         List<ProcessInstanceEntity> findByCorrKeyAndStatus(@Param("corrKey") String corrKey,
                 @Param("status") String status);
 
+        /**
+         * corrKey(대출프로세스관리번호)에 해당하는 진행 중 루트 인스턴스.
+         * 서브프로세스({@code instId != rootInstId})는 제외한다.
+         */
+        @Query("select pi from ProcessInstanceEntity pi "
+                + "where pi.corrKey = :corrKey "
+                + "and pi.status = 'Running' "
+                + "and (pi.rootInstId is null or pi.rootInstId = pi.instId) "
+                + "order by pi.startedDate desc, pi.instId desc")
+        List<ProcessInstanceEntity> findRunningRootByCorrKey(@Param("corrKey") String corrKey);
+
         @Query("select pi from ProcessInstanceEntity pi "
                 + "where pi.corrKey in :corrKeys and pi.status = :status")
         List<ProcessInstanceEntity> findByCorrKeyInAndStatus(
