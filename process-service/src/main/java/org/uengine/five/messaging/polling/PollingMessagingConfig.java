@@ -52,6 +52,9 @@ public class PollingMessagingConfig {
     @Value("${uengine.messaging.polling.inbox-ttl-cron:0 0 3 * * ?}")
     private String ttlCron;
 
+    @Value("${uengine.messaging.polling.inbox-ttl-enabled:true}")
+    private boolean ttlEnabled;
+
     @Bean
     public EventPublisher inboxEventPublisher(EventInboxRepository repo, JdbcTemplate jdbc) {
         return new org.uengine.five.messaging.polling.InboxEventPublisher(repo, jdbc);
@@ -114,6 +117,11 @@ public class PollingMessagingConfig {
     }
 
     private void scheduleTtlCleanup(Scheduler sched) throws SchedulerException {
+        if (!ttlEnabled) {
+            log.info("[inbox-ttl] disabled by configuration (uengine.messaging.polling.inbox-ttl-enabled=false)");
+            return;
+        }
+
         JobDetail job = JobBuilder.newJob(InboxTtlCleanupQuartzJob.class)
                 .withIdentity(TTL_JOB_KEY)
                 .storeDurably(false)
