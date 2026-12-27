@@ -31,6 +31,8 @@ import org.uengine.modeling.resource.ResourceManager;
  *
  * <p>BPMN: archive 최고 버전 → deploy-request/{path}/{version}.bpmn
  * <p>Rule: definitions 현재본 + versions 최고 버전 → deploy-request/businessRules/... 동일 구조
+ * <p>Rule apply: deploy-apply 현재본 + 최고 버전 본문 → definitions.
+ * 버전 번호는 대상 definitions 기준(없으면 1.0, 있으면 최고+1).
  */
 @Service
 public class DefinitionDeployLocalImpl implements DefinitionDeployService {
@@ -257,6 +259,7 @@ public class DefinitionDeployLocalImpl implements DefinitionDeployService {
         boolean wroteCurrent = false;
         boolean wroteVersion = false;
         String stagedVersion = null;
+        String appliedVersion = null;
 
         try {
             String currentBody = BusinessRuleDeployFiles.readCurrentRule(
@@ -283,19 +286,21 @@ public class DefinitionDeployLocalImpl implements DefinitionDeployService {
                         basePath, VersionedBpmnFiles.ROOT_DEFINITIONS, ruleId, previousVersion);
             }
 
+            appliedVersion = BusinessRuleDeployFiles.nextVersion(basePath, ruleId);
+
             saveRuleDefinition(ruleId, currentBody);
             wroteCurrent = true;
-            saveRuleVersion(ruleId, stagedVersion, versionBody);
+            saveRuleVersion(ruleId, appliedVersion, versionBody);
             wroteVersion = true;
 
             BusinessRuleDeployFiles.deleteRuleStagingTree(
                     basePath, VersionedBpmnFiles.ROOT_DEPLOY_APPLY, ruleId);
 
-            result.setVersion(stagedVersion);
+            result.setVersion(appliedVersion);
             result.setSuccess(true);
             log.info(
-                    "Rule deploy apply ok: path={}, stagedVersion={}, created={}, deployApplyDeleted=true",
-                    path, stagedVersion, !hadPreviousCurrent);
+                    "Rule deploy apply ok: path={}, stagedVersion={}, appliedVersion={}, created={}, deployApplyDeleted=true",
+                    path, stagedVersion, appliedVersion, !hadPreviousCurrent);
         } catch (Exception e) {
             String message = extractMessage(e);
             try {
@@ -307,7 +312,7 @@ public class DefinitionDeployLocalImpl implements DefinitionDeployService {
                         previousVersionBody,
                         wroteCurrent,
                         wroteVersion,
-                        stagedVersion);
+                        appliedVersion);
             } catch (Exception rollbackError) {
                 log.error("Rule deploy apply rollback failed: path={}", path, rollbackError);
                 message = message + "; rollback also failed: " + extractMessage(rollbackError);
@@ -385,15 +390,15 @@ public class DefinitionDeployLocalImpl implements DefinitionDeployService {
             String previousVersionBody,
             boolean wroteCurrent,
             boolean wroteVersion,
-            String stagedVersion) throws Exception {
+            String appliedVersion) throws Exception {
 
-        if (wroteVersion && stagedVersion != null
-                && (previousVersion == null || !previousVersion.equals(stagedVersion))) {
-            DefaultResource stagedVersionResource = new DefaultResource(
+        if (wroteVersion && appliedVersion != null
+                && (previousVersion == null || !previousVersion.equals(appliedVersion))) {
+            DefaultResource appliedVersionResource = new DefaultResource(
                     VersionedBpmnFiles.ROOT_DEFINITIONS + "/"
                             + BusinessRuleDeployFiles.ROOT_BUSINESS_RULES + "/" + ruleId
-                            + "/versions/" + stagedVersion + ".rule");
-            resourceManager.delete(stagedVersionResource);
+                            + "/versions/" + appliedVersion + ".rule");
+            resourceManager.delete(appliedVersionResource);
         }
 
         if (wroteVersion && previousVersion != null && previousVersionBody != null) {

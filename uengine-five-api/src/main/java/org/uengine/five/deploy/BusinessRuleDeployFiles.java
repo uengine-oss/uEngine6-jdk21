@@ -170,6 +170,17 @@ public final class BusinessRuleDeployFiles {
         return Optional.of(versions.get(0));
     }
 
+    /**
+     * definitions 쪽 다음 버전.
+     * 버전 파일이 없으면 {@code 1.0}, 있으면 최고 버전의 마지막 자리를 1 올린다.
+     * 예: 없음 → 1.0, 1.1 → 1.2, 1.3 → 1.4
+     */
+    public static String nextVersion(String basePath, String ruleId) throws IOException {
+        return findHighestVersion(basePath, VersionedBpmnFiles.ROOT_DEFINITIONS, ruleId)
+                .map(VersionedBpmnFiles::incrementVersion)
+                .orElse("1.0");
+    }
+
     public static String readCurrentRule(String basePath, String root, String ruleId) throws IOException {
         Path file = currentRuleFile(basePath, root, ruleId);
         if (!Files.isRegularFile(file)) {
