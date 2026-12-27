@@ -12,6 +12,9 @@ public interface EventMappingRepository extends JpaRepository<EventMappingEntity
 
     List<EventMappingEntity> findAllByEventNameOrderByIdAsc(String eventName);
 
+    /** event_name 유니크 전제. 동일 이름이 여러 행이면 IncorrectResultSizeDataAccessException. */
+    EventMappingEntity findByEventName(String eventName);
+
     Optional<EventMappingEntity> findByEventNameAndDefinitionIdAndTracingTagAndIsStartEvent(
             String eventName,
             String definitionId,

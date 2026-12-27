@@ -4,10 +4,8 @@ import java.io.Serializable;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.regex.Pattern;
 
 import org.slf4j.Logger;
@@ -15,7 +13,6 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
-import org.uengine.contexts.EventSynchronization;
 import org.uengine.five.dto.ProcessExecutionCommand;
 import org.uengine.five.dto.ProcessVariableValue;
 import org.uengine.five.entity.EventMappingEntity;
@@ -32,8 +29,8 @@ import org.uengine.kernel.GlobalContext;
 import org.uengine.kernel.HumanActivity;
 import org.uengine.kernel.ProcessInstance;
 import org.uengine.kernel.ReceiveActivity;
-import org.uengine.util.UEngineUtil;
 import org.uengine.kernel.bpmn.Event;
+import org.uengine.util.UEngineUtil;
 
 import com.fasterxml.jackson.annotation.JsonAutoDetect;
 import com.fasterxml.jackson.annotation.JsonInclude;
@@ -88,23 +85,21 @@ public class AsyncEventListener {
             if (!UEngineUtil.isNotEmpty(actorEndpoint)) {
                 actorEndpoint = resolveEsbHeaderEmnb(eventContent);
             }
-            List<EventMappingEntity> eventMappings =
-                    eventMappingRepository.findAllByEventNameOrderByIdAsc(eventType);
-
-            if (eventMappings.isEmpty()) {
+            EventMappingEntity mapping = eventMappingRepository.findByEventName(eventType);
+            if (mapping == null) {
                 String decoded = decodeNumericCsvIfNeeded(typeHeader);
                 if (!decoded.equals(typeHeader)) {
                     eventType = decoded;
-                    eventMappings = eventMappingRepository.findAllByEventNameOrderByIdAsc(eventType);
+                    mapping = eventMappingRepository.findByEventName(eventType);
                 }
             }
 
-            if (eventMappings.isEmpty()) {
+            if (mapping == null) {
                 log.error("[BPM] EventMapping not found for eventType='{}'", eventType);
                 throw new IllegalStateException("EventMappingEntity is null for eventType: " + eventType);
             }
 
-            processEventMappings(eventMappings, eventType, eventContent, inboxCorrKey, actorEndpoint);
+            processEventMapping(mapping, eventType, eventContent, inboxCorrKey, actorEndpoint);
         } catch (Exception e) {
             throw new RuntimeException("Error wheneverEvent :" + e.getMessage(), e);
         }
@@ -130,80 +125,114 @@ public class AsyncEventListener {
         return value.isEmpty() ? null : value;
     }
 
-    private void processEventMappings(
-            List<EventMappingEntity> eventMappings,
+    /**
+     * event_name → mapping 1건.
+     * corr = inbox.corr_key 우선, 없으면 payload[mapping.correlation_key].
+     * 인스턴스 있음 → tracing_tag 단위업무 처리 (진행 중 아니면 에러).
+     * 인스턴스 없음 → is_start_event 이면 start, 아니면 에러.
+     */
+    private void processEventMapping(
+            EventMappingEntity mapping,
             String eventType,
             HashMap<String, Object> eventContent,
             String inboxCorrKey,
             String actorEndpoint) throws Exception {
-        Set<String> receiveCorrelationValues = new LinkedHashSet<>();
-        Set<String> startedDefinitions = new LinkedHashSet<>();
-        int startFailures = 0;
-        int handled = 0;
-        boolean duplicateStart = false;
-        boolean shouldTriggerWaitingEvents = false;
+        String correlationValue = resolveCorrelationValue(mapping, eventContent, inboxCorrKey);
+        if (!UEngineUtil.isNotEmpty(correlationValue)) {
+            throw new NonRetryableInboxException(
+                    "correlation value missing for eventType=" + eventType);
+        }
 
-        for (EventMappingEntity mapping : eventMappings) {
-            String correlationField = mapping.getCorrelationKey();
-            Object payloadCorrelation = correlationField == null ? null : eventContent.get(correlationField);
-            String correlationValue = payloadCorrelation != null
-                    ? payloadCorrelation.toString()
-                    : firstNonBlank(inboxCorrKey, correlationField);
+        String mappedDefinition = withoutBpmnExtension(mapping.getDefinitionId());
+        List<ProcessInstanceEntity> matchingInstances = processInstanceRepository.findByCorrKey(correlationValue)
+                .stream()
+                .filter(instance -> mappedDefinition.equals(withoutBpmnExtension(instance.getDefId())))
+                .toList();
+        List<ProcessInstanceEntity> runningInstances = matchingInstances.stream()
+                .filter(instance -> "Running".equals(instance.getStatus()))
+                .toList();
 
-            if (Boolean.TRUE.equals(mapping.isStartEvent())
-                    && startedDefinitions.add(mapping.getDefinitionId())) {
-                try {
-                    if (!hasStartedMappedDefinition(mapping, correlationValue)) {
-                        startMappedDefinition(mapping, correlationValue, eventContent);
-                        handled++;
-                    } else {
-                        duplicateStart = true;
-                    }
-                } catch (Exception e) {
-                    startFailures++;
-                    log.error("[BPM] Failed to start mapped definition: eventType={}, definitionId={}",
-                            eventType, mapping.getDefinitionId(), e);
-                }
+        if (Boolean.TRUE.equals(mapping.isStartEvent())) {
+            if (!matchingInstances.isEmpty()) {
+                throw NonRetryableInboxException.duplicate();
             }
+            startMappedDefinition(mapping, correlationValue, eventContent);
+            return;
+        }
 
-            if (correlationValue != null) {
-                receiveCorrelationValues.add(correlationValue);
+        if (runningInstances.isEmpty()) {
+            if (!matchingInstances.isEmpty()) {
+                throw new NonRetryableInboxException(
+                        "Unit of work is not in progress: eventType=" + eventType
+                                + ", tracingTag=" + mapping.getTracingTag()
+                                + ", corrKey=" + correlationValue);
             }
-            if (!Boolean.TRUE.equals(mapping.isStartEvent()) && payloadCorrelation == null) {
-                shouldTriggerWaitingEvents = true;
-            }
+            throw new NonRetryableInboxException(
+                    "Process instance not found: eventType=" + eventType
+                            + ", corrKey=" + correlationValue);
         }
 
-        for (String correlationValue : receiveCorrelationValues) {
-            handled += triggerReceiveActivitiesByCorrKeyAndEventType(
-                    correlationValue, eventType, eventContent, actorEndpoint);
-        }
-
-        if (startFailures > 0 && handled == 0) {
-            throw new IllegalStateException("All mapped process starts failed for eventType: " + eventType);
-        }
-
-        if (shouldTriggerWaitingEvents) {
-            handled += triggerWaitingEvents(eventType);
-        }
-        if (handled == 0 && (duplicateStart || receiveCorrelationValues.stream().anyMatch(
-                key -> hasCompletedMappedWork(eventMappings, key)))) {
-            throw NonRetryableInboxException.duplicate();
+        for (ProcessInstanceEntity processInstanceEntity : runningInstances) {
+            deliverToTracingTag(processInstanceEntity, mapping, eventType, eventContent, actorEndpoint);
         }
     }
 
-    private boolean hasCompletedMappedWork(List<EventMappingEntity> mappings, String corrKey) {
-        for (ProcessInstanceEntity instance : processInstanceRepository.findByCorrKey(corrKey)) {
-            for (EventMappingEntity mapping : mappings) {
-                if (!Boolean.TRUE.equals(mapping.isStartEvent())
-                        && withoutBpmnExtension(mapping.getDefinitionId()).equals(withoutBpmnExtension(instance.getDefId()))
-                        && worklistRepository.findByInstIdAndStatusIn(instance.getInstId(), List.of("COMPLETED"))
-                                .stream().anyMatch(task -> mapping.getTracingTag().equals(task.getTrcTag()))) {
-                    return true;
-                }
+    private void deliverToTracingTag(
+            ProcessInstanceEntity processInstanceEntity,
+            EventMappingEntity mapping,
+            String eventType,
+            HashMap<String, Object> eventContent,
+            String actorEndpoint) throws Exception {
+        String tracingTag = mapping.getTracingTag();
+        if (!UEngineUtil.isNotEmpty(tracingTag)) {
+            throw new NonRetryableInboxException(
+                    "tracingTag missing in EventMapping for eventType=" + eventType);
+        }
+
+        ProcessInstance instance = instanceServiceImpl
+                .getProcessInstanceLocal(processInstanceEntity.getInstId().toString());
+        applyEventValues(instance, eventContent);
+
+        Activity target = findRunningActivity(instance, tracingTag);
+        if (target == null) {
+            throw new NonRetryableInboxException(
+                    "Unit of work is not in progress: eventType=" + eventType
+                            + ", tracingTag=" + tracingTag
+                            + ", instId=" + processInstanceEntity.getInstId());
+        }
+
+        if (target instanceof Event event && !Event.THROW_EVENT.equals(event.getEventType())) {
+            event.onMessage(instance, tracingTag);
+            return;
+        }
+        if (target instanceof ReceiveActivity receiveActivity) {
+            String previousUserId = GlobalContext.getUserId();
+            try {
+                validateHumanActivityCompletion(instance, target, actorEndpoint);
+                ((DefaultProcessInstance) instance).set(
+                        tracingTag,
+                        DefaultProcessInstance.EVENT_DATA,
+                        (Serializable) eventContent);
+                receiveActivity.fireReceived(instance, eventContent);
+            } finally {
+                GlobalContext.setUserId(previousUserId);
+            }
+            return;
+        }
+
+        throw new NonRetryableInboxException(
+                "Unsupported activity for event delivery: eventType=" + eventType
+                        + ", tracingTag=" + tracingTag
+                        + ", activity=" + target.getClass().getName());
+    }
+
+    private static Activity findRunningActivity(ProcessInstance instance, String tracingTag) throws Exception {
+        for (Activity activity : instance.getCurrentRunningActivities()) {
+            if (tracingTag.equals(activity.getTracingTag())) {
+                return activity;
             }
         }
-        return false;
+        return null;
     }
 
     private void startMappedDefinition(
@@ -218,15 +247,20 @@ public class AsyncEventListener {
         instanceService.start(command);
     }
 
-    boolean hasStartedMappedDefinition(EventMappingEntity mapping, String correlationValue) {
-        if (!UEngineUtil.isNotEmpty(correlationValue)) {
-            return false;
-        }
-        String mappedDefinition = withoutBpmnExtension(mapping.getDefinitionId());
-        return processInstanceRepository.findByCorrKey(correlationValue).stream()
-                .map(ProcessInstanceEntity::getDefId)
-                .map(AsyncEventListener::withoutBpmnExtension)
-                .anyMatch(mappedDefinition::equals);
+    /**
+     * inbox.corr_key 우선, 없으면 payload[mapping.correlation_key].
+     * 인입 시점에 이미 뽑아 둔 업무키를 우선 사용한다.
+     */
+    private static String resolveCorrelationValue(
+            EventMappingEntity mapping,
+            Map<String, Object> eventContent,
+            String inboxCorrKey) {
+        String correlationField = mapping.getCorrelationKey();
+        Object payloadCorrelation = correlationField == null || eventContent == null
+                ? null
+                : eventContent.get(correlationField);
+        String payloadValue = payloadCorrelation == null ? null : payloadCorrelation.toString();
+        return firstNonBlank(inboxCorrKey, payloadValue);
     }
 
     private static String withoutBpmnExtension(String definitionId) {
@@ -236,44 +270,6 @@ public class AsyncEventListener {
         return definitionId.endsWith(".bpmn")
                 ? definitionId.substring(0, definitionId.length() - ".bpmn".length())
                 : definitionId;
-    }
-
-    private int triggerReceiveActivitiesByCorrKeyAndEventType(
-            String correlationValue,
-            String eventType,
-            HashMap<String, Object> eventContent,
-            String actorEndpoint) throws Exception {
-        int handled = 0;
-        List<ProcessInstanceEntity> processInstances =
-                processInstanceRepository.findByCorrKeyAndStatus(correlationValue, "Running");
-        for (ProcessInstanceEntity processInstanceEntity : processInstances) {
-            ProcessInstance instance = instanceServiceImpl
-                    .getProcessInstanceLocal(processInstanceEntity.getInstId().toString());
-
-            applyEventValues(instance, eventContent);
-
-            activityLoop:
-            for (Activity activity : instance.getCurrentRunningActivities()) {
-                for (EventSynchronization sync : activity.getEventSynchronizations()) {
-                    if (sync != null && eventType.equals(sync.getEventType())) {
-                        String previousUserId = GlobalContext.getUserId();
-                        try {
-                            validateHumanActivityCompletion(instance, activity, actorEndpoint);
-                            ((DefaultProcessInstance) instance).set(
-                                    activity.getTracingTag(),
-                                    DefaultProcessInstance.EVENT_DATA,
-                                    (Serializable) eventContent);
-                            ((ReceiveActivity) activity).fireReceived(instance, eventContent);
-                            handled++;
-                        } finally {
-                            GlobalContext.setUserId(previousUserId);
-                        }
-                        break activityLoop;
-                    }
-                }
-            }
-        }
-        return handled;
     }
 
     void validateHumanActivityCompletion(
@@ -321,27 +317,6 @@ public class AsyncEventListener {
         instance.setProperty(activity.getTracingTag(), HumanActivity.PVKEY_TASKID,
                 String.valueOf(owned.getTaskId()));
         GlobalContext.setUserId(actorEndpoint.trim());
-    }
-
-    private int triggerWaitingEvents(String eventType) throws Exception {
-        int handled = 0;
-        List<ProcessInstanceEntity> processInstances = processInstanceRepository.findByStatus("Running");
-        for (ProcessInstanceEntity processInstanceEntity : processInstances) {
-            ProcessInstance instance = instanceServiceImpl
-                    .getProcessInstanceLocal(processInstanceEntity.getInstId().toString());
-            for (Activity activity : instance.getCurrentRunningActivities()) {
-                if (activity instanceof Event) {
-                    Event event = (Event) activity;
-                    if (eventType.equals(event.getEventKey())
-                            && !Event.THROW_EVENT.equals(event.getEventType())) {
-                        event.onMessage(instance, event.getTracingTag());
-                        handled++;
-                    }
-                    break;
-                }
-            }
-        }
-        return handled;
     }
 
     static ProcessVariableValue[] toProcessVariables(
