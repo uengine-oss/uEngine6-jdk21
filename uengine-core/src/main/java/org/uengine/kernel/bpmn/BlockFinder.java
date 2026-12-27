@@ -43,7 +43,9 @@ public class BlockFinder {
         depth++;
         visitActivityStack.push(activity);
 
-        for (SequenceFlow sequenceFlow : activity.getIncomingSequenceFlows()) {
+        // 순회 중 incoming 목록이 바뀌어도 안전하게, 스냅샷으로 순회
+        List<SequenceFlow> incomings = new ArrayList<SequenceFlow>(activity.getIncomingSequenceFlows());
+        for (SequenceFlow sequenceFlow : incomings) {
             Activity sourceActivity = sequenceFlow.getSourceActivity();
 
             if (sequenceFlow.isFeedback())
@@ -93,8 +95,12 @@ public class BlockFinder {
                 continue;
 
             Activity sourceActivity = sequenceFlow.getSourceActivity();
+            if (sourceActivity == null)
+                continue;
 
             Integer distanceOfThis = distancesByActivity.get(sourceActivity.getTracingTag());
+            if (distanceOfThis == null)
+                continue;
 
             if (!activitiesByDistanceMap.containsKey(distanceOfThis)) {
                 activitiesByDistanceMap.put(distanceOfThis, new ArrayList<Activity>());
@@ -110,7 +116,13 @@ public class BlockFinder {
 
     protected void findBlockMembers() {
         blockMembers = new ArrayList<Activity>();
-        int branch = joinActivity.getIncomingSequenceFlows().size();
+        // feedback(루프백) 유입은 블록 분기 수에서 제외한다.
+        // 포함하면 backToHere 루프가 있는 join에서 branch가 과대 계산되어
+        // split 매칭이 어긋날 수 있다.
+        int branch = countNonFeedbackIncomings(joinActivity);
+        if (branch < 1) {
+            branch = joinActivity.getIncomingSequenceFlows().size();
+        }
 
         for (int i = 1; activitiesByDistanceMap.containsKey(i) && activitiesByDistanceMap.get(i).size() > 0; i++) {
 
@@ -127,7 +139,7 @@ public class BlockFinder {
                 }
             } else {
                 for (Activity activity : activitiesInDepth) {
-                    branch += activity.getIncomingSequenceFlows().size() - 1;
+                    branch += countNonFeedbackIncomings(activity) - 1;
 
                     blockMembers.add(activity);
                 }
@@ -135,6 +147,16 @@ public class BlockFinder {
 
         }
 
+    }
+
+    private static int countNonFeedbackIncomings(Activity activity) {
+        int count = 0;
+        for (SequenceFlow sequenceFlow : activity.getIncomingSequenceFlows()) {
+            if (!sequenceFlow.isFeedback()) {
+                count++;
+            }
+        }
+        return count;
     }
 
     public static List<Activity> getPossibleBlockMembers(List<Activity> blockMembers, ProcessInstance instance)

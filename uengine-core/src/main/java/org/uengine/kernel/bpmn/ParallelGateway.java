@@ -31,11 +31,25 @@ public class ParallelGateway extends Gateway {
 		SequenceFlow sequenceFlow = null;
 		for (Iterator<SequenceFlow> it = getIncomingSequenceFlows().iterator(); it.hasNext(); ) {
 			sequenceFlow = it.next();
-			String status = (sequenceFlow.getSourceActivity()).getStatus(instance);
-			// SKIP은 "완료"로 간주되어 join이 열려야 한다.
-			// (branch 중 하나가 SKIPPED이면 기존 로직은 join이 영원히 열리지 않음)
-			// if (!status.equals(Activity.STATUS_COMPLETED)) {
-			if (!(Activity.STATUS_COMPLETED.equals(status) || Activity.STATUS_SKIPPED.equals(status))) {
+			Activity sourceActivity = sequenceFlow.getSourceActivity();
+			if (sourceActivity == null) {
+				return false;
+			}
+
+			String status = sourceActivity.getStatus(instance);
+			// SKIP/STOP은 "완료"로 간주되어 join이 열려야 한다.
+			// (branch 중 하나가 SKIPPED/STOPPED이면 기존 로직은 join이 영원히 열리지 않음)
+			if (!(Activity.STATUS_COMPLETED.equals(status) || Activity.STATUS_SKIPPED.equals(status)
+					|| Activity.STATUS_STOPPED.equals(status))) {
+				return false;
+			}
+
+			// 유입이 "조인" 게이트웨이인 경우(incoming > 1):
+			// 게이트웨이 COMPLETED 만으로는 이전 블록 잔여 RUNNING 여부를 알 수 없다.
+			// split 게이트웨이(incoming == 1)까지 검사하면 불필요하게 join이 막힐 수 있어 제외한다.
+			if (sourceActivity instanceof Gateway
+					&& sourceActivity.getIncomingSequenceFlows().size() > 1
+					&& Gateway.hasTokenInPreviousActivities(instance, sourceActivity)) {
 				return false;
 			}
 		}

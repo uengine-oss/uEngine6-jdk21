@@ -109,31 +109,44 @@ public class FlowActivity extends ComplexActivity {
 
     private void calculateDistanceRecursive(Map<String, Integer> distancesFromStartEvent, Activity activity,
             int distance, Set<String> visited) {
-        if (activity == null || visited.contains(activity.getTracingTag())) {
+        if (activity == null) {
             return;
         }
 
+        // 현재 경로상의 사이클만 차단한다. 전역 visited로 첫 경로를 고정하면
+        // 병렬 분기 후 합류(짧은 경로로 먼저 도착한 join)에서 다른 병렬 유입이
+        // feedback으로 오인된다.
+        if (visited.contains(activity.getTracingTag())) {
+            return;
+        }
+
+        Integer existing = distancesFromStartEvent.get(activity.getTracingTag());
+        if (existing != null && existing >= distance) {
+            // 이미 같거나 더 긴 경로로 기록됨 → 이 경로로는 자손 depth를 키울 수 없음
+            return;
+        }
+        distancesFromStartEvent.put(activity.getTracingTag(), distance);
+
         visited.add(activity.getTracingTag());
-
-        if (!distancesFromStartEvent.containsKey(activity.getTracingTag())
-                || distancesFromStartEvent.get(activity.getTracingTag()) < distance) {
-            distancesFromStartEvent.put(activity.getTracingTag(), distance);
-        }
-
-        for (SequenceFlow outgoingFlow : activity.getOutgoingSequenceFlows()) {
-            Activity targetActivity = outgoingFlow.getTargetActivity();
-            calculateDistanceRecursive(distancesFromStartEvent, targetActivity, distance + 1, visited);
-        }
-        // NEW: 바운더리 이벤트 경로는 "나중에" 도달하므로 +2 부여해 되돌아가는 선(isFeedback) 판단에 반영
-        if (getChildActivities() != null) {
-            for (Object childObj : getChildActivities()) {
-                if (!(childObj instanceof Event))
-                    continue;
-                Event boundary = (Event) childObj;
-                if (boundary.getAttachedToRef() == null || !boundary.getAttachedToRef().equals(activity.getTracingTag()))
-                    continue;
-                calculateDistanceRecursive(distancesFromStartEvent, boundary, distance + 2, visited);
+        try {
+            for (SequenceFlow outgoingFlow : activity.getOutgoingSequenceFlows()) {
+                Activity targetActivity = outgoingFlow.getTargetActivity();
+                calculateDistanceRecursive(distancesFromStartEvent, targetActivity, distance + 1, visited);
             }
+            // NEW: 바운더리 이벤트 경로는 "나중에" 도달하므로 +2 부여해 되돌아가는 선(isFeedback) 판단에 반영
+            if (getChildActivities() != null) {
+                for (Object childObj : getChildActivities()) {
+                    if (!(childObj instanceof Event))
+                        continue;
+                    Event boundary = (Event) childObj;
+                    if (boundary.getAttachedToRef() == null
+                            || !boundary.getAttachedToRef().equals(activity.getTracingTag()))
+                        continue;
+                    calculateDistanceRecursive(distancesFromStartEvent, boundary, distance + 2, visited);
+                }
+            }
+        } finally {
+            visited.remove(activity.getTracingTag());
         }
     }
 
@@ -395,15 +408,6 @@ public class FlowActivity extends ComplexActivity {
                     sourceActivity = sequenceFlow.getSourceActivity();
                 }
 
-                if (sourceActivity != null) {
-                    if (!sourceActivity.getOutgoingSequenceFlows().contains(sequenceFlow)) {
-                        sourceActivity.addOutgoingTransition(sequenceFlow);
-                        sequenceFlow.setSourceActivity(sourceActivity);
-                    } else {
-                        System.out.println("duplicated SequenceFlow in FlowActivity " + getName());
-                    }
-                }
-
                 // target
                 String target = sequenceFlow.getTargetRef();
                 Activity targetActivity = null;
@@ -421,6 +425,23 @@ public class FlowActivity extends ComplexActivity {
                     }
                 } else if (sequenceFlow.getTargetActivity() != null) {
                     targetActivity = sequenceFlow.getTargetActivity();
+                }
+
+                // ProcessDefinition.getActivity("")는 프로세스 자신을 반환한다. sourceRef/targetRef가 비어 있는 선을
+                // 연결하면 게이트웨이가 프로세스 자체를 다음 액티비티로 실행해 시작 이벤트부터 재실행되므로 연결하지 않는다.
+                if (sourceActivity == getProcessDefinition() || targetActivity == getProcessDefinition()) {
+                    System.out.println("[FlowActivity] ignore sequence flow with empty sourceRef/targetRef: "
+                            + sequenceFlow.getTracingTag() + " (" + source + " -> " + target + ")");
+                    continue;
+                }
+
+                if (sourceActivity != null) {
+                    if (!sourceActivity.getOutgoingSequenceFlows().contains(sequenceFlow)) {
+                        sourceActivity.addOutgoingTransition(sequenceFlow);
+                        sequenceFlow.setSourceActivity(sourceActivity);
+                    } else {
+                        System.out.println("duplicated SequenceFlow in FlowActivity " + getName());
+                    }
                 }
 
                 if (targetActivity != null) {
@@ -491,13 +512,16 @@ public class FlowActivity extends ComplexActivity {
 
             } else if (childActivity instanceof Gateway) {
                 final Gateway gateway = (Gateway) childActivity;
-                Iterator<SequenceFlow> it = sequenceFlows.iterator();
-                while (it.hasNext()) {
-                    SequenceFlow flow = it.next();
-                    if (flow.getTracingTag().equals(gateway.getDefaultFlow())) {
-                        flow.setCondition(new Otherwise());
-                        flow.setOtherwise(true);
-                        break;
+                String defaultFlow = gateway.getDefaultFlow();
+                if (defaultFlow != null && sequenceFlows != null) {
+                    Iterator<SequenceFlow> it = sequenceFlows.iterator();
+                    while (it.hasNext()) {
+                        SequenceFlow flow = it.next();
+                        if (flow.getTracingTag() != null && flow.getTracingTag().equals(defaultFlow)) {
+                            flow.setCondition(new Otherwise());
+                            flow.setOtherwise(true);
+                            break;
+                        }
                     }
                 }
             }
