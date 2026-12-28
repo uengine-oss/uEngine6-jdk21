@@ -2,6 +2,7 @@ package org.uengine.five.businessrule;
 
 import java.util.Map;
 
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 import org.uengine.kernel.bpmn.BusinessRuleRuntime;
@@ -22,6 +23,8 @@ public class BusinessRuleRuntimeImpl implements BusinessRuleRuntime {
     @Override
     public Map<String, Object> evaluate(String ruleId, Map<String, Object> inputs) throws Exception {
         BusinessRuleStore.BusinessRuleFile file = businessRuleStore.loadOrThrow(ruleId);
+        LoggerFactory.getLogger(BusinessRuleRuntimeImpl.class).info("DMN evaluate ruleId={} ruleName=\"{}\"",
+                ruleId.replaceAll("\\p{Cntrl}", " "), String.valueOf(file.getName()).replaceAll("\\p{Cntrl}", " "));
         return businessRuleEvaluator.evaluate(file.getRuleJson(), inputs);
     }
 }

@@ -5,6 +5,7 @@ import java.util.Map;
 
 import com.fasterxml.jackson.annotation.JsonAlias;
 
+import org.slf4j.LoggerFactory;
 import org.uengine.kernel.GlobalContext;
 import org.uengine.kernel.ParameterContext;
 import org.uengine.kernel.ProcessInstance;
@@ -112,6 +113,8 @@ public class BusinessRuleTask extends ReceiveActivity {
         }
 
         Map<String, Object> inputs = buildRuleInputs(instance);
+        LoggerFactory.getLogger(BusinessRuleTask.class).info("DMN call instanceId={} ruleId={}",
+                instance.getInstanceId(), ruleId.replaceAll("\\p{Cntrl}", " "));
         Map<String, Object> outputs = runtime.evaluate(ruleId, inputs);
         applyRuleOutputs(instance, outputs);
         fireComplete(instance);

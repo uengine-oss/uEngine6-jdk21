@@ -4414,7 +4414,9 @@ public class InstanceServiceImpl implements InstanceService {
             }
 
             // DMN 실행
-            Map<String, Object> evaluationResult = businessRuleEvaluator.evaluate(ruleJson, inputs);
+            Map<String, Object> evaluationResult = Boolean.TRUE.equals(request.get("returnRows"))
+                    ? businessRuleEvaluator.evaluateDmnXml(dmnXmlNode.asText(), inputs, true)
+                    : businessRuleEvaluator.evaluate(ruleJson, inputs);
 
             // 실행 시간 측정 종료
             long executionTime = System.currentTimeMillis() - startTime;

@@ -52,7 +52,7 @@ public class BusinessRuleEvaluator {
 
         JsonNode dmnXmlNode = ruleJson.get("dmnXml");
         if (dmnXmlNode != null && dmnXmlNode.isTextual() && !dmnXmlNode.asText().isBlank()) {
-            return evaluateDmnXml(dmnXmlNode.asText(), inputs);
+            return evaluateDmnXml(dmnXmlNode.asText(), inputs, false);
         }
 
         throw new IllegalArgumentException("ruleJson must have either rules(array) or dmnXml(string)");
@@ -92,7 +92,7 @@ public class BusinessRuleEvaluator {
         return new LinkedHashMap<>();
     }
 
-    private Map<String, Object> evaluateDmnXml(String dmnXml, Map<String, Object> inputs) {
+    public Map<String, Object> evaluateDmnXml(String dmnXml, Map<String, Object> inputs, boolean returnRows) {
         Map<String, Object> annotationValues = new HashMap<>();
         String normalized = exposeNoteAnnotation(normalizeDmnXmlForCamunda(dmnXml), annotationValues);
 
@@ -119,6 +119,19 @@ public class BusinessRuleEvaluator {
         }
         annotationValues.forEach(vars::putValue);
 
+        if (returnRows) {
+            // 테스트 요청에만 리스너를 연결해 엔진이 선택한 규칙 번호를 표시한다.
+            List<String> ids = new ArrayList<>();
+            var rows = DmnEngineConfiguration.createDefaultDmnEngineConfiguration()
+                    .customPostDecisionTableEvaluationListeners(List.of(event ->
+                            event.getMatchingRules().forEach(rule -> ids.add(rule.getId()))))
+                    .buildEngine().evaluateDecisionTable(decision, vars);
+            var response = new LinkedHashMap<String, Object>();
+            response.put("rows", rows.stream().map(DmnDecisionRuleResult::getEntryMap).toList());
+            int index = rows.size() == 1 && ids.size() == 1 ? extractRuleIds(normalized).indexOf(ids.get(0)) : -1;
+            if (index >= 0) response.put("matchedRuleIndex", index);
+            return response;
+        }
         DmnDecisionTableResult result = DMN_ENGINE.evaluateDecisionTable(decision, vars);
         if (result == null || result.isEmpty()) {
             return new LinkedHashMap<>();
