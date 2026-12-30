@@ -4407,16 +4407,8 @@ public class InstanceServiceImpl implements InstanceService {
             BusinessRuleStore.BusinessRuleFile ruleFile = businessRuleStore.loadOrThrow(ruleId);
             JsonNode ruleJson = ruleFile.getRuleJson();
 
-            // dmnXml 필드 확인
-            JsonNode dmnXmlNode = ruleJson.get("dmnXml");
-            if (dmnXmlNode == null || !dmnXmlNode.isTextual() || dmnXmlNode.asText().isBlank()) {
-                throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "DMN XML is not defined in the rule");
-            }
-
-            // DMN 실행
-            Map<String, Object> evaluationResult = Boolean.TRUE.equals(request.get("returnRows"))
-                    ? businessRuleEvaluator.evaluateDmnXml(dmnXmlNode.asText(), inputs, true)
-                    : businessRuleEvaluator.evaluate(ruleJson, inputs);
+            Map<String, Object> evaluationResult = businessRuleEvaluator.evaluate(
+                    ruleJson, inputs, Boolean.TRUE.equals(request.get("returnRows")));
 
             // 실행 시간 측정 종료
             long executionTime = System.currentTimeMillis() - startTime;

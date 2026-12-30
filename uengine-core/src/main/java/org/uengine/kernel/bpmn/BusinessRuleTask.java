@@ -9,6 +9,7 @@ import org.slf4j.LoggerFactory;
 import org.uengine.kernel.GlobalContext;
 import org.uengine.kernel.ParameterContext;
 import org.uengine.kernel.ProcessInstance;
+import org.uengine.kernel.ProcessVariableValue;
 import org.uengine.kernel.ResultPayload;
 import org.uengine.kernel.ReceiveActivity;
 
@@ -255,7 +256,18 @@ public class BusinessRuleTask extends ReceiveActivity {
                 continue; // don't overwrite with null
             }
 
-            instance.setBeanProperty(targetVar, String.valueOf(v));
+            // 복수 매칭의 출력 열만 다중값으로 저장한다. 단일 FEEL 목록은 기존 처리 유지.
+            if (v instanceof Object[] values && values.length > 1) {
+                ProcessVariableValue multiple = new ProcessVariableValue();
+                multiple.setName(targetVar);
+                for (Object value : values) {
+                    multiple.moveToAdd();
+                    multiple.setValue(value == null ? null : String.valueOf(value));
+                }
+                instance.setBeanProperty(targetVar, multiple);
+            } else {
+                instance.setBeanProperty(targetVar, String.valueOf(v));
+            }
             applied = true;
         }
 

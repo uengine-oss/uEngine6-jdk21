@@ -21,8 +21,6 @@ import org.w3c.dom.NodeList;
 
 import org.camunda.bpm.dmn.engine.DmnDecision;
 import org.camunda.bpm.dmn.engine.DmnDecisionRuleResult;
-import org.camunda.bpm.dmn.engine.DmnDecisionTableResult;
-import org.camunda.bpm.dmn.engine.DmnEngine;
 import org.camunda.bpm.dmn.engine.DmnEngineConfiguration;
 import org.camunda.bpm.engine.variable.VariableMap;
 import org.camunda.bpm.engine.variable.Variables;
@@ -33,26 +31,28 @@ import org.springframework.web.server.ResponseStatusException;
 import com.fasterxml.jackson.databind.JsonNode;
 
 /**
- * Evaluates business rule JSON stored under ruleJson.rules (hitPolicy=FIRST).
+ * Evaluates stored DMN tables and legacy FIRST rules.
  */
 @Component
 public class BusinessRuleEvaluator {
 
-    private static final DmnEngine DMN_ENGINE = DmnEngineConfiguration.createDefaultDmnEngineConfiguration()
-            .buildEngine();
-
     public Map<String, Object> evaluate(JsonNode ruleJson, Map<String, Object> inputs) {
+        return evaluate(ruleJson, inputs, false);
+    }
+
+    public Map<String, Object> evaluate(JsonNode ruleJson, Map<String, Object> inputs, boolean returnRows) {
         if (ruleJson == null) {
             throw new IllegalArgumentException("ruleJson is required");
         }
+        JsonNode xml = ruleJson.get("dmnXml");
+        if (xml != null && xml.isTextual() && !xml.asText().isBlank()) {
+            return evaluateDmnXml(xml.asText(), inputs, returnRows);
+        }
         JsonNode rules = ruleJson.get("rules");
         if (rules != null && rules.isArray()) {
-            return evaluateJsonRules(rules, inputs);
-        }
-
-        JsonNode dmnXmlNode = ruleJson.get("dmnXml");
-        if (dmnXmlNode != null && dmnXmlNode.isTextual() && !dmnXmlNode.asText().isBlank()) {
-            return evaluateDmnXml(dmnXmlNode.asText(), inputs, false);
+            var result = evaluateJsonRules(rules, inputs);
+            if (!returnRows) return result;
+            return Map.of("rows", result.isEmpty() ? List.of() : List.of(result));
         }
 
         throw new IllegalArgumentException("ruleJson must have either rules(array) or dmnXml(string)");
@@ -102,9 +102,14 @@ public class BusinessRuleEvaluator {
             throw new IllegalArgumentException("DMN decision id not found");
         }
 
+        List<String> ids = new ArrayList<>();
+        var engine = DmnEngineConfiguration.createDefaultDmnEngineConfiguration()
+                .customPostDecisionTableEvaluationListeners(List.of(event ->
+                        event.getMatchingRules().forEach(rule -> ids.add(rule.getId()))))
+                .buildEngine();
         DmnDecision decision;
         try (InputStream in = new ByteArrayInputStream(normalized.getBytes(StandardCharsets.UTF_8))) {
-            decision = DMN_ENGINE.parseDecision(decisionId, in);
+            decision = engine.parseDecision(decisionId, in);
         } catch (Exception e) {
             throw new IllegalArgumentException("Failed to parse DMN XML", e);
         }
@@ -119,28 +124,22 @@ public class BusinessRuleEvaluator {
         }
         annotationValues.forEach(vars::putValue);
 
-        if (returnRows) {
-            // 테스트 요청에만 리스너를 연결해 엔진이 선택한 규칙 번호를 표시한다.
-            List<String> ids = new ArrayList<>();
-            var rows = DmnEngineConfiguration.createDefaultDmnEngineConfiguration()
-                    .customPostDecisionTableEvaluationListeners(List.of(event ->
-                            event.getMatchingRules().forEach(rule -> ids.add(rule.getId()))))
-                    .buildEngine().evaluateDecisionTable(decision, vars);
-            var response = new LinkedHashMap<String, Object>();
-            response.put("rows", rows.stream().map(DmnDecisionRuleResult::getEntryMap).toList());
-            int index = rows.size() == 1 && ids.size() == 1 ? extractRuleIds(normalized).indexOf(ids.get(0)) : -1;
-            if (index >= 0) response.put("matchedRuleIndex", index);
-            return response;
-        }
-        DmnDecisionTableResult result = DMN_ENGINE.evaluateDecisionTable(decision, vars);
-        if (result == null || result.isEmpty()) {
-            return new LinkedHashMap<>();
-        }
-
-        DmnDecisionRuleResult single = result.getSingleResult();
+        var rows = engine.evaluateDecisionTable(decision, vars).stream()
+                .map(DmnDecisionRuleResult::getEntryMap).toList();
+        int index = rows.size() == 1 && ids.size() == 1 ? extractRuleIds(normalized).indexOf(ids.get(0)) : -1;
         Map<String, Object> out = new LinkedHashMap<>();
-        // DMN에 정의된 출력 이름과 타입을 그대로 반환한다.
-        out.putAll(single.getEntryMap());
+        if (returnRows) {
+            out.put("rows", rows);
+        } else if (rows.size() == 1) {
+            out.putAll(rows.get(0));
+        } else if (rows.size() > 1) {
+            // 행 순서와 누락된 열의 위치를 유지한다.
+            rows.stream().flatMap(row -> row.keySet().stream()).distinct()
+                    .forEach(key -> out.put(key, rows.stream().map(row -> row.get(key)).toArray()));
+        }
+        if (index >= 0) out.put("matchedRuleIndex", index);
+        if (returnRows) return out;
+
         // 기존 내보내기 파일의 대문자 출력 이름도 기존 매핑에서 사용할 수 있게 유지한다.
         if (!out.containsKey("outcome") && out.containsKey("Outcome")) {
             out.put("outcome", out.get("Outcome"));
@@ -151,10 +150,6 @@ public class BusinessRuleEvaluator {
         if (out.containsKey("annotation") && !out.containsKey("note")) {
             out.put("note", out.get("annotation")); // 기존 out_note 매핑 호환
         }
-
-        // matchedRuleIndex 계산: DMN XML과 입력값을 사용하여 정확한 인덱스 계산
-        int matchedRuleIndex = calculateMatchedRuleIndex(normalized, result, coercedInputs);
-        out.put("matchedRuleIndex", matchedRuleIndex);
 
         return out;
     }
@@ -502,51 +497,6 @@ public class BusinessRuleEvaluator {
     }
 
     /**
-     * Calculate the index of the matched rule in DMN XML.
-     * For FIRST hit policy, returns the index of the first matching rule (0-based).
-     * 
-     * This implementation parses DMN XML to extract rule conditions and evaluates
-     * each rule in order to find the first matching rule.
-     * 
-     * @param dmnXml DMN XML string
-     * @param result DMN evaluation result
-     * @param inputs Input values used for evaluation
-     * @return 0-based index of the matched rule, or 0 if cannot be determined
-     */
-    private int calculateMatchedRuleIndex(String dmnXml, DmnDecisionTableResult result, Map<String, Object> inputs) {
-        if (dmnXml == null || result == null || result.isEmpty() || inputs == null) {
-            return 0;
-        }
-
-        try {
-            // DMN XML에서 규칙들을 순서대로 추출
-            List<DmnRuleCondition> rules = extractRuleConditions(dmnXml);
-
-            if (rules.isEmpty()) {
-                return 0;
-            }
-
-            // 각 규칙을 순서대로 평가하여 첫 번째 매칭 규칙 찾기
-            for (int i = 0; i < rules.size(); i++) {
-                DmnRuleCondition rule = rules.get(i);
-                if (evaluateRuleCondition(rule, inputs)) {
-                    return i;
-                }
-            }
-
-            // 매칭되는 규칙이 없는 경우 (이론적으로는 발생하지 않아야 함)
-            return 0;
-        } catch (Exception e) {
-            // 에러 발생 시 기본값 0 반환
-            if ("true".equalsIgnoreCase(System.getProperty("uengine.businessrule.debug"))) {
-                System.out.println("[BusinessRuleEvaluator] Failed to calculate matchedRuleIndex: " + e.getMessage());
-                e.printStackTrace();
-            }
-            return 0;
-        }
-    }
-
-    /**
      * Extract rule IDs from DMN XML in order.
      * 
      * @param dmnXml DMN XML string
@@ -756,94 +706,6 @@ public class BusinessRuleEvaluator {
         }
 
         return -1;
-    }
-
-    /**
-     * Evaluate a single rule condition against input values.
-     */
-    private boolean evaluateRuleCondition(DmnRuleCondition rule, Map<String, Object> inputs) {
-        if (rule == null || inputs == null) {
-            return false;
-        }
-
-        List<String> inputEntries = rule.getInputEntries();
-        Map<Integer, String> inputKeys = rule.getInputKeys();
-
-        if (inputEntries.size() != inputKeys.size()) {
-            return false;
-        }
-
-        // 각 inputEntry를 평가
-        int inputIndex = 0;
-        for (String inputEntry : inputEntries) {
-            String inputKey = inputKeys.get(inputIndex + 1); // input index는 1부터 시작
-            if (inputKey == null) {
-                return false;
-            }
-
-            Object inputValue = inputs.get(inputKey);
-            if (!evaluateInputEntry(inputEntry, inputValue)) {
-                return false;
-            }
-
-            inputIndex++;
-        }
-
-        return true;
-    }
-
-    /**
-     * Evaluate a single input entry condition.
-     * Supports: ">=", "<=", ">", "<", "=", "-" (wildcard)
-     */
-    private boolean evaluateInputEntry(String entry, Object inputValue) {
-        if (entry == null) {
-            return false;
-        }
-
-        entry = entry.trim();
-
-        // 와일드카드 "-"는 항상 매칭
-        if ("-".equals(entry)) {
-            return true;
-        }
-
-        if (inputValue == null) {
-            return false;
-        }
-
-        // 숫자 비교
-        BigDecimal inputNum = toBigDecimal(inputValue);
-
-        // 패턴 매칭: ">= 600", "<= 599", "> 100", "< 50", "= 100"
-        Pattern comparisonPattern = Pattern.compile("(>=|<=|>|<|=)\\s*([+-]?\\d+(?:\\.\\d+)?)");
-        Matcher matcher = comparisonPattern.matcher(entry);
-
-        if (matcher.find()) {
-            String operator = matcher.group(1);
-            BigDecimal compareValue = new BigDecimal(matcher.group(2));
-
-            int cmp = inputNum.compareTo(compareValue);
-
-            switch (operator) {
-                case ">=":
-                    return cmp >= 0;
-                case "<=":
-                    return cmp <= 0;
-                case ">":
-                    return cmp > 0;
-                case "<":
-                    return cmp < 0;
-                case "=":
-                    return cmp == 0;
-                default:
-                    return false;
-            }
-        }
-
-        // 문자열 비교 (fallback)
-        String inputStr = String.valueOf(inputValue);
-        return entry.equals(inputStr);
     }
 
     /**
