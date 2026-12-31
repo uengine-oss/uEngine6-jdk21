@@ -7,6 +7,8 @@ import java.nio.charset.StandardCharsets;
 import java.util.List;
 
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
+import org.uengine.five.deploy.VersionedBpmnFiles;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Primary;
 import org.springframework.http.HttpStatus;
@@ -47,6 +49,14 @@ public class DefinitionServiceLocalImpl implements DefinitionServiceLocal {
 
     @Autowired
     ResourceManager resourceManager;
+
+    @Value("${uengine.definition.basePath}")
+    private String basePath;
+
+    @Override
+    public String findLatestArchiveVersion(String defPath) throws java.io.IOException {
+        return VersionedBpmnFiles.findLatestArchiveVersion(basePath, defPath);
+    }
 
     private final ObjectMapper plainObjectMapper = new ObjectMapper();
 

@@ -11,6 +11,9 @@ package org.uengine.processmanager;
  */
 public interface DefinitionServiceLocal {
 
+    /** Latest numeric BPMN archive version, or null when none exists. */
+    String findLatestArchiveVersion(String defPath) throws Exception;
+
     /**
      * Returns raw definition content for a given path.
      *

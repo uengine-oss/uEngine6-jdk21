@@ -129,6 +129,8 @@ import org.uengine.modeling.resource.DefaultResource;
 import org.uengine.modeling.resource.IContainer;
 import org.uengine.modeling.resource.IResource;
 import org.uengine.modeling.resource.ResourceManager;
+import org.uengine.processmanager.DefinitionServiceLocal;
+import org.uengine.five.deploy.VersionedBpmnFiles;
 import org.uengine.util.UEngineUtil;
 import org.uengine.webservices.worklist.DefaultWorkList;
 
@@ -164,6 +166,9 @@ public class InstanceServiceImpl implements InstanceService {
 
     @Autowired
     ResourceManager resourceManager;
+
+    @Autowired
+    DefinitionServiceLocal definitionServiceLocal;
 
     @Autowired
     ApplicationContext applicationContext;
@@ -276,7 +281,7 @@ public class InstanceServiceImpl implements InstanceService {
         String filePath = command.getProcessDefinitionId();
         String corrKeyValue = command.getCorrelationKeyValue();
         String group = command.getGroup();
-        String definitionXml = command.getDefinitionXml();
+        String definitionXml = simulation ? command.getDefinitionXml() : null;
 
         Object definition;
         try {
@@ -299,6 +304,8 @@ public class InstanceServiceImpl implements InstanceService {
                 }
             }
             // under construction
+        } catch (ResponseStatusException e) {
+            throw e;
         } catch (ClassNotFoundException cnfe) {
             // ClassNotFoundException을 처리하고, 500 Internal Server Error 반환
             throw new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR, "Class not found", cnfe);
@@ -538,65 +545,30 @@ public class InstanceServiceImpl implements InstanceService {
         }
     }
 
+    public void requireExecutionArchive(ProcessInstanceEntity entity) throws Exception {
+        if (entity == null || !Activity.STATUS_RUNNING.equalsIgnoreCase(entity.getStatus())
+                || ProcessTransactionContext.isFileSimulationId(entity.getInstId())) return;
+        String version = entity.getDefVerId();
+        if (!VersionedBpmnFiles.isDotSeparatedNumericVersion(version)) return;
+        String id = entity.getDefId();
+        String file = id.endsWith(".bpmn") ? id : id + ".bpmn";
+        if (resourceManager.exists(new DefaultResource("/archive/" + file + "/" + version + ".bpmn"))) return;
+
+        log.warn("[BPM] Execution archive not found: instId={}, defId={}, defVerId={}", entity.getInstId(), id, version);
+        throw new ResponseStatusException(HttpStatus.CONFLICT,
+                "Process definition [" + id + "] version [" + version + "] not found for instance ["
+                        + entity.getInstId() + "]. Import or restore the original version file.");
+    }
+
     private String findHighestNumberedFileName(String defPath) throws Exception {
-        if (!defPath.endsWith(".bpmn")) {
-            defPath = defPath + ".bpmn";
+        String version = definitionServiceLocal.findLatestArchiveVersion(defPath);
+        if (version == null) {
+            log.warn("[BPM] No numeric archive version found: defId={}", defPath);
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND,
+                    "No numeric version found for process definition [" + defPath
+                            + "]. Save the process at least once to create a version, then retry.");
         }
-        IContainer archive = new ContainerResource();
-        archive.setPath("/archive/" + defPath);
-        if (!resourceManager.isContainer(archive)) {
-            return null;
-        }
-
-        List<IResource> files = new ArrayList<>(resourceManager.listFiles(archive));
-        if (files.isEmpty()) {
-            return null;
-        }
-        files.sort((f1, f2) -> {
-            String name1 = f1.getName().replaceFirst("\\.bpmn$", "");
-            String name2 = f2.getName().replaceFirst("\\.bpmn$", "");
-
-            boolean isName1Version = isDotSeparatedNumericVersion(name1);
-            boolean isName2Version = isDotSeparatedNumericVersion(name2);
-
-            // Prefer version-like names, and sort them in descending order:
-            // 0.11 > 0.10 > 0.9 > 0.3 ...
-            if (isName1Version && isName2Version) {
-                return compareDotSeparatedNumericVersions(name2, name1);
-            } else if (isName1Version) {
-                return -1;
-            } else if (isName2Version) {
-                return 1;
-            } else {
-                return name1.compareTo(name2);
-            }
-        });
-
-        return files.get(0).getName().replaceFirst("\\.bpmn$", "");
-    }
-
-    private boolean isDotSeparatedNumericVersion(String str) {
-        // e.g. "0.9", "0.10", "1", "1.0.3"
-        return str != null && str.matches("\\d+(?:\\.\\d+)*");
-    }
-
-    private int compareDotSeparatedNumericVersions(String v1, String v2) {
-        String[] p1 = v1.split("\\.");
-        String[] p2 = v2.split("\\.");
-
-        int max = Math.max(p1.length, p2.length);
-        for (int i = 0; i < max; i++) {
-            java.math.BigInteger n1 = i < p1.length ? new java.math.BigInteger(p1[i]) : java.math.BigInteger.ZERO;
-            java.math.BigInteger n2 = i < p2.length ? new java.math.BigInteger(p2[i]) : java.math.BigInteger.ZERO;
-
-            int cmp = n1.compareTo(n2);
-            if (cmp != 0) {
-                return cmp;
-            }
-        }
-
-        // Same numeric version
-        return 0;
+        return version;
     }
 
     @RequestMapping(value = "/instance/{instanceId}/stop", method = RequestMethod.POST)
@@ -1150,6 +1122,9 @@ public class InstanceServiceImpl implements InstanceService {
             throws Exception {
         ProcessInstance instance = getProcessInstanceLocal(instanceId);
 
+        if (instance instanceof JPAProcessInstance jpa) {
+            requireExecutionArchive(jpa.getProcessInstanceEntity());
+        }
         Map variables = ((DefaultProcessInstance) instance).getVariables();
         Map<String, Object> filteredVariables = new HashMap<>();
 
@@ -1718,8 +1693,8 @@ public class InstanceServiceImpl implements InstanceService {
             instance = (JPAProcessInstance) getProcessInstanceLocal(String.valueOf(processInstanceEntity.getInstId()));
 
         } else { // if no instances running, create new instance:
-            Object definition = definitionService.getDefinition(serviceEndpointEntity.getEvents().get(0).getDefId(),
-                    null);
+            String defId = serviceEndpointEntity.getEvents().get(0).getDefId();
+            Object definition = definitionService.getDefinition(defId, findHighestNumberedFileName(defId));
 
             ProcessDefinition processDefinition = (ProcessDefinition) definition;
 
@@ -1818,6 +1793,10 @@ public class InstanceServiceImpl implements InstanceService {
         }
 
         // WorkItemAccess.requireVisible(worklistEntity, currentActorEndpoint());
+        if (!ProcessTransactionContext.isFileSimulationId(worklistEntity.getInstId())
+                && ("NEW".equals(worklistEntity.getStatus()) || "RUNNING".equals(worklistEntity.getStatus()))) {
+            requireExecutionArchive(processInstanceRepository.findById(worklistEntity.getInstId()).orElse(null));
+        }
         String defId = worklistEntity.getDefId();
         ProcessDefinition definition = (ProcessDefinition) definitionService.getDefinition(defId,
                 worklistEntity.getDefVerId());
@@ -2802,6 +2781,8 @@ public class InstanceServiceImpl implements InstanceService {
         try {
             String version = findHighestNumberedFileName(processCommand.getProcessDefinitionId());
             definition = definitionService.getDefinition(processCommand.getProcessDefinitionId(), version);
+        } catch (ResponseStatusException e) {
+            throw e;
         } catch (ClassNotFoundException cnfe) {
             // ClassNotFoundException을 처리하고, 500 Internal Server Error 반환
             throw new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR, "Class not found", cnfe);
@@ -2910,6 +2891,8 @@ public class InstanceServiceImpl implements InstanceService {
 
             putWorkItemComplete(taskId, command.getWorkItem(), isSimulate);
             return instance;
+        } catch (ResponseStatusException e) {
+            throw e;
         } catch (Exception e) {
             e.printStackTrace();
             throw new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR,
@@ -2984,8 +2967,10 @@ public class InstanceServiceImpl implements InstanceService {
             if (worklistEntity != null) {
                 List<WorkItemResource> result = new ArrayList<>();
                 for (WorklistEntity entity : worklistEntity) {
+                    requireExecutionArchive(processInstanceEntity.getInstId().equals(entity.getInstId())
+                            ? processInstanceEntity : processInstanceRepository.findById(entity.getInstId()).orElse(null));
                     ProcessDefinition definition = (ProcessDefinition) definitionService
-                            .getDefinition(entity.getDefId());
+                            .getDefinition(entity.getDefId(), entity.getDefVerId());
                     HumanActivity activity = (HumanActivity) definition.getActivity(entity.getTrcTag());
 
                     WorkItemResource workItem = new WorkItemResource();

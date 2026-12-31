@@ -107,6 +107,16 @@ public final class VersionedBpmnFiles {
         return sorted;
     }
 
+    /** Execution IDs are relative to archive. Preserve folders such as export/ and import/. */
+    public static String findLatestArchiveVersion(String basePath, String defPath) throws IOException {
+        String path = defPath.replace('\\', '/').replaceFirst("^/+", "");
+        if (path.isBlank() || path.contains(":") || java.util.Arrays.asList(path.split("/")).contains("..")) {
+            throw new IllegalArgumentException("Invalid BPMN path: " + defPath);
+        }
+        if (!path.endsWith(".bpmn")) path += ".bpmn";
+        return findHighestVersion(basePath, ROOT_ARCHIVE, ROOT_ARCHIVE + "/" + path).orElse(null);
+    }
+
     public static Optional<String> findHighestVersion(String basePath, String root, String definitionPath)
             throws IOException {
         Path dir = definitionDir(basePath, root, definitionPath);

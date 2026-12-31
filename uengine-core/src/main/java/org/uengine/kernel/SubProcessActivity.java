@@ -14,6 +14,8 @@ import java.util.Set;
 import java.util.Vector;
 
 import org.uengine.contexts.TextContext;
+import org.uengine.kernel.bpmn.CallActivity;
+import org.uengine.processmanager.DefinitionServiceLocal;
 import org.uengine.util.UEngineUtil;
 
 public class SubProcessActivity extends DefaultActivity implements NeedArrangementToSerialize {
@@ -851,19 +853,23 @@ public class SubProcessActivity extends DefaultActivity implements NeedArrangeme
 
         realDefinitionId = getDefinitionId();
 
-        // replace with production version of the Sub process.
-        // TODO: version manager
-        // if(!instance.isSimulation()){
-        //
-        // VersionManager versionManager =
-        // MetaworksRemoteService.getComponent(VersionManager.class);
-        // versionManager.setAppName("codi");
-        //
-        // realDefinitionId =
-        // versionManager.getProductionResourcePath(realDefinitionId);
-        // }
+        String resolvedVersion = version;
+        if (this instanceof CallActivity) {
+            realDefinitionId = realDefinitionId.replace('\\', '/').replaceFirst("^/+", "")
+                    .replaceFirst("^(definitions|archive)/", "");
+            if (java.util.Arrays.asList(realDefinitionId.split("/")).contains("..")) {
+                throw new UEngineException("Invalid call definition path: " + realDefinitionId);
+            }
+            resolvedVersion = GlobalContext.getComponent(DefinitionServiceLocal.class)
+                    .findLatestArchiveVersion(realDefinitionId);
+            if (resolvedVersion == null) {
+                throw new UEngineException("No numeric version found for sub process [" + realDefinitionId
+                        + "] (instId=" + instance.getInstanceId() + ", tracingTag=" + getTracingTag()
+                        + "). Save the sub process at least once to create a version, then retry.");
+            }
+        }
 
-        subProcessInstance = instance.getProcessTransactionContext().getProcessDefinition(realDefinitionId, version)
+        subProcessInstance = instance.getProcessTransactionContext().getProcessDefinition(realDefinitionId, resolvedVersion)
                 .createInstance(subProcessInstanceName, options);
 
         if (isConnectedMultipleSubProcesses)

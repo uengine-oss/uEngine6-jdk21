@@ -269,8 +269,13 @@ public class JPAProcessInstance extends DefaultProcessInstance implements Transa
             if (testDefinition != null) {
                 setProcessDefinition(testDefinition);
             } else {
-                setProcessDefinition((ProcessDefinition) definitionService.getDefinition(processInstanceEntity.getDefId(),
-                        processInstanceEntity.getDefVerId()));
+                try {
+                    setProcessDefinition((ProcessDefinition) definitionService.getDefinition(processInstanceEntity.getDefId(),
+                            processInstanceEntity.getDefVerId()));
+                } catch (RuntimeException error) {
+                    instanceService.requireExecutionArchive(processInstanceEntity);
+                    throw error;
+                }
             }
         }
         return super.getProcessDefinition();
